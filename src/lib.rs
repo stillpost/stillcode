@@ -1046,8 +1046,39 @@ fn read_at_conf(
             hist[(s.round() as usize).min(255)] += 1;
         }
         let split = otsu(&hist);
-        let cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
+        let mut cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
         if let Some((kind, payload)) = cells_to_payload(&cells) {
+            return (Some(Decoded { kind, payload }), 1.0);
+        }
+        // Soft retry: the cells whose brightness sits closest to the split
+        // are the likeliest misreads. Flip the weakest one, then pairs, and
+        // let the error-correcting code (which accepts only a valid
+        // codeword) judge.
+        let mut weak: Vec<usize> = (0..score.len()).collect();
+        weak.sort_by(|&a, &b| {
+            (score[a] - split)
+                .abs()
+                .partial_cmp(&(score[b] - split).abs())
+                .unwrap()
+        });
+        let mut hit = None;
+        'soft: for (n, &i) in weak.iter().take(20).enumerate() {
+            cells[i] = !cells[i];
+            if let Some(r) = cells_to_payload(&cells) {
+                hit = Some(r);
+                break 'soft;
+            }
+            for &j in weak.iter().take(n.min(10)) {
+                cells[j] = !cells[j];
+                if let Some(r) = cells_to_payload(&cells) {
+                    hit = Some(r);
+                    break 'soft;
+                }
+                cells[j] = !cells[j];
+            }
+            cells[i] = !cells[i];
+        }
+        if let Some((kind, payload)) = hit {
             return (Some(Decoded { kind, payload }), 1.0);
         }
         let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);
