@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.7
+
+- Soft retry: when the cells do not form a valid codeword, the weakest cells (brightness nearest the on/off split) are flipped singly and in pairs and the error-correcting code judges each try. Only a valid codeword is ever accepted.
+
 ## 0.1.6
 
 - More retry variants for hard frames: percentile contrast stretch, a slight soften for over-sharpened or noisy frames, and sharpening after each contrast fix.
