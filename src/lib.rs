@@ -461,7 +461,61 @@ pub fn decode(w: usize, h: usize, gray: &[u8]) -> Option<Decoded> {
             return Some(d);
         }
     }
+    // Out of focus or shaken: sharpen (unsharp mask) at a few strengths and
+    // try again. Cheap next to the first pass, and only runs when it failed.
+    for radius in [2usize, 4, 7] {
+        let sharp = unsharp(img_w, img_h, px, radius, 2.5);
+        let simg = Img {
+            w: img_w,
+            h: img_h,
+            px: &sharp,
+        };
+        let mut h2 = [0u32; 256];
+        for &p in &sharp {
+            h2[p as usize] += 1;
+        }
+        let t2 = otsu(&h2);
+        for fg_dark in [true, false] {
+            if let Some(d) = try_polarity(&simg, t2, fg_dark) {
+                return Some(d);
+            }
+        }
+    }
     None
+}
+
+/// `img + amount * (img - boxblur(img, radius))`, clamped; the box blur is
+/// separable and runs on running sums.
+fn unsharp(w: usize, h: usize, px: &[u8], radius: usize, amount: f64) -> Vec<u8> {
+    let blur_pass = |src: &[f32], horizontal: bool| -> Vec<f32> {
+        let mut out = vec![0f32; w * h];
+        let (len, lines) = if horizontal { (w, h) } else { (h, w) };
+        let idx = |line: usize, i: usize| {
+            if horizontal {
+                line * w + i
+            } else {
+                i * w + line
+            }
+        };
+        let r = radius as isize;
+        for line in 0..lines {
+            for i in 0..len as isize {
+                let (a, b) = ((i - r).max(0), (i + r).min(len as isize - 1));
+                let mut sum = 0f32;
+                for j in a..=b {
+                    sum += src[idx(line, j as usize)];
+                }
+                out[idx(line, i as usize)] = sum / (b - a + 1) as f32;
+            }
+        }
+        out
+    };
+    let f: Vec<f32> = px.iter().map(|&v| v as f32).collect();
+    let blurred = blur_pass(&blur_pass(&f, true), false);
+    f.iter()
+        .zip(&blurred)
+        .map(|(&o, &b)| (o as f64 + amount * (o - b) as f64).clamp(0.0, 255.0) as u8)
+        .collect()
 }
 
 fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
