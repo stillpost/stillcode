@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9
+
+- Refinement now also corrects perspective (two projective terms), lens distortion (one radial term) and rotation, which a coarse scan of the opening's direction seeds. Found on real phone photos of a screen: a sharp close-up showed 70% cell clarity yet failed because the opening's direction was several degrees out. Those photos now read.
+
 ## 0.1.8
 
 - Alignment refinement: a tilted phone view is a perspective that the ring's ellipse only approximates, so the sampling grid could sit slightly off the cells while every cell still looked crisp (high `conf`, no read). When the cells look crisp but do not decode, the decoder now nudges the centre, rotation and shape to maximise how decisive the cells are and lets the error-correcting code judge each improvement. Tilts up to about 30% read, up from about 15%.
