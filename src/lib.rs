@@ -432,6 +432,8 @@ pub struct Located {
     pub cy: f64,
     /// radius of the ring's centre line, in pixels
     pub r: f64,
+    /// 0..1: how clearly the cells can be made out (1 = it reads)
+    pub conf: f64,
 }
 
 /// Finds the ring of a Stillcode in a greyscale frame (row-major, w*h bytes),
@@ -440,26 +442,35 @@ pub fn locate(w: usize, h: usize, gray: &[u8]) -> Option<Located> {
     if w < 40 || h < 40 || gray.len() != w * h {
         return None;
     }
-    let img = Img { w, h, px: gray };
-    let mut hist = [0u32; 256];
-    for &p in gray {
-        hist[p as usize] += 1;
-    }
-    let thr = otsu(&hist);
-    for fg_dark in [true, false] {
-        let found = scan_rings(&img, thr, fg_dark, |cx, cy, t| {
-            ring_gap(&img, thr, fg_dark, cx, cy, t)?;
-            Some(Located {
-                cx,
-                cy,
-                r: (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt(),
-            })
-        });
-        if found.is_some() {
-            return found;
+    let try_px = |px: &[u8]| -> Option<Located> {
+        let img = Img { w, h, px };
+        let mut hist = [0u32; 256];
+        for &p in px {
+            hist[p as usize] += 1;
         }
+        let thr = otsu(&hist);
+        for fg_dark in [true, false] {
+            let found = scan_rings(&img, thr, fg_dark, |cx, cy, t| {
+                ring_gap(&img, thr, fg_dark, cx, cy, t)?;
+                let (read, conf) = read_at_conf(&img, thr, fg_dark, cx, cy, t);
+                Some(Located {
+                    cx,
+                    cy,
+                    r: (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt(),
+                    conf: if read.is_some() { 1.0 } else { conf },
+                })
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    };
+    if let Some(l) = try_px(gray) {
+        return Some(l);
     }
-    None
+    // out of focus or washed out: normalise contrast and sharpen
+    variants(w, h, gray).find_map(|v| try_px(&v))
 }
 
 /// Reads a Stillcode out of a greyscale frame (row-major, w*h bytes).
@@ -499,17 +510,17 @@ pub fn decode(w: usize, h: usize, gray: &[u8]) -> Option<Decoded> {
             return Some(d);
         }
     }
-    // Out of focus or shaken: sharpen (unsharp mask) at a few strengths and
-    // try again. Cheap next to the first pass, and only runs when it failed.
-    for radius in [2usize, 4, 7] {
-        let sharp = unsharp(img_w, img_h, px, radius, 2.5);
+    // Out of focus, shaken, washed out by glare: normalise the local contrast
+    // and sharpen at a few strengths, then try again. Cheap next to the first
+    // pass, and only runs when it failed.
+    for var in variants(img_w, img_h, px) {
         let simg = Img {
             w: img_w,
             h: img_h,
-            px: &sharp,
+            px: &var,
         };
         let mut h2 = [0u32; 256];
-        for &p in &sharp {
+        for &p in &var {
             h2[p as usize] += 1;
         }
         let t2 = otsu(&h2);
@@ -520,6 +531,42 @@ pub fn decode(w: usize, h: usize, gray: &[u8]) -> Option<Decoded> {
         }
     }
     None
+}
+
+/// Washed-out or glary frames: subtract the local mean (a big box blur) and
+/// stretch what is left so its spread fills the range. Ink and paper that sit a
+/// few levels apart become a full-contrast image again.
+fn local_norm(w: usize, h: usize, px: &[u8], radius: usize) -> Vec<u8> {
+    let mean = unsharp(w, h, px, radius, -1.0); // img - (img - blur) = blur
+    let diff: Vec<f32> = px
+        .iter()
+        .zip(&mean)
+        .map(|(&a, &b)| a as f32 - b as f32)
+        .collect();
+    let n = diff.len() as f32;
+    let var = diff.iter().map(|d| d * d).sum::<f32>() / n;
+    let g = 80.0 / var.sqrt().max(2.0);
+    diff.iter()
+        .map(|d| (128.0 + d * g).clamp(0.0, 255.0) as u8)
+        .collect()
+}
+
+/// The frame variants tried, in order, when the plain read fails.
+fn variants(w: usize, h: usize, px: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    let r = (w.max(h) / 10).max(8);
+    let steps: [(usize, usize); 6] = [(r, 0), (r, 2), (r, 4), (0, 2), (0, 4), (0, 7)];
+    steps.into_iter().map(move |(norm, sharp)| {
+        let base = if norm > 0 {
+            local_norm(w, h, px, norm)
+        } else {
+            px.to_vec()
+        };
+        if sharp > 0 {
+            unsharp(w, h, &base, sharp, 2.5)
+        } else {
+            base
+        }
+    })
 }
 
 /// `img + amount * (img - boxblur(img, radius))`, clamped; the box blur is
@@ -897,6 +944,20 @@ fn read_at(
     cy: f64,
     t: [[f64; 2]; 2],
 ) -> Option<Decoded> {
+    read_at_conf(img, thr, fg_dark, cx, cy, t).0
+}
+
+/// Like `read_at`, and also how clearly the cells could be made out (0..1):
+/// the share whose brightness sits clearly on one side of the on/off split.
+/// A scanner shows it as progress while a code is blurry or washed out.
+fn read_at_conf(
+    img: &Img,
+    thr: f64,
+    fg_dark: bool,
+    cx: f64,
+    cy: f64,
+    t: [[f64; 2]; 2],
+) -> (Option<Decoded>, f64) {
     // a point at radius `rho` (1 = the ring) and angle `a`, offset by (ox, oy) in the same units
     let map = |rho: f64, a: f64, ox: f64, oy: f64| {
         let (ux, uy) = (rho * a.cos() + ox, rho * a.sin() + oy);
@@ -905,8 +966,11 @@ fn read_at(
             cy + t[1][0] * ux + t[1][1] * uy,
         )
     };
-    let gap_angle = ring_gap(img, thr, fg_dark, cx, cy, t)?;
+    let Some(gap_angle) = ring_gap(img, thr, fg_dark, cx, cy, t) else {
+        return (None, 0.0);
+    };
     let tracks = layout();
+    let mut conf = 0.0f64;
     for mirrored in [false, true] {
         let dir = if mirrored { -1.0 } else { 1.0 };
         let mut score: Vec<f64> = Vec::new();
@@ -933,10 +997,32 @@ fn read_at(
         let split = otsu(&hist);
         let cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
         if let Some((kind, payload)) = cells_to_payload(&cells) {
-            return Some(Decoded { kind, payload });
+            return (Some(Decoded { kind, payload }), 1.0);
+        }
+        let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);
+        for (&s, &c) in score.iter().zip(&cells) {
+            if c {
+                on += s;
+                n_on += 1.0;
+            } else {
+                off += s;
+                n_off += 1.0;
+            }
+        }
+        if n_on > 0.0 && n_off > 0.0 {
+            let sep = on / n_on - off / n_off;
+            let clear = score
+                .iter()
+                .filter(|&&s| (s - split).abs() > 0.3 * sep)
+                .count() as f64
+                / score.len() as f64;
+            // a code with real contrast and mostly decisive cells; the floor
+            // keeps noise on a plain ring from looking like progress
+            let c = ((clear - 0.5) / 0.4).clamp(0.0, 0.95) * (sep / 40.0).clamp(0.0, 1.0);
+            conf = conf.max(c);
         }
     }
-    None
+    (None, conf)
 }
 
 // ---- tests ---------------------------------------------------------------

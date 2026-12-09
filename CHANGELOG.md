@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+- Washed-out and glary frames: when a plain read fails, the decoder and `locate()` normalise local contrast (subtract the local mean, stretch the spread) before sharpening, so ink and paper a few percent apart still read.
+- `locate()` is blur-tolerant (same retry variants as `decode()`).
+- `Located::conf` (0..1): how clearly the cells can be made out, for showing read progress on a code that does not decode yet.
+
 ## 0.1.4
 
 - `locate()`: finds a code's ring (centre and radius) without reading the cells, so a scanner can aim, zoom, focus on and upscale a code it cannot yet decode.
