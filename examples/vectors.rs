@@ -1,9 +1,10 @@
 //! Prints the vector file: `cargo run --example vectors > vectors/v1.txt`.
 fn main() {
     println!("# Stillcode v1 vectors: <kind> <payload hex> <one 0/1 string per track>");
-    let cases: [(u8, &[u8]); 4] = [
+    let cases: [(u8, &[u8]); 5] = [
         (1, b"kwee26@stillpost.dev"),
         (2, b"stillpost.dev|K7QM-92XD"),
+        (5, b"0123456789abcdefghijstillpost.dev"),
         (3, &[0x5a, 0x3d, 0x7a, 0x1e, 0x2e, 0x7a, 0x68, 0xa3]),
         (
             4,

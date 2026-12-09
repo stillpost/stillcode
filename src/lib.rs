@@ -66,6 +66,7 @@ pub const KIND_ADDRESS: u8 = 1; // UTF-8 "name@host"
 pub const KIND_PAIR: u8 = 2; // UTF-8 pairing link
 pub const KIND_FINGERPRINT: u8 = 3; // up to 36 raw bytes (identity chips)
 pub const KIND_VERIFY: u8 = 4; // 60 decimal digits packed into 25 bytes
+pub const KIND_PAIR_PACKED: u8 = 5; // pairing: 20 code bytes, then the host (up to 16 bytes)
 
 /// One concentric track: its radius and the angle (degrees, clockwise from
 /// +x) of each cell centre.
