@@ -1,0 +1,13 @@
+[package]
+name = "stillcode"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0"
+description = "Stillcode: a scannable circular code in the shape of the Stillpost mark. Encoder, Reed-Solomon, and a camera-frame decoder; zero dependencies."
+repository = "https://github.com/stillpost/stillcode"
+readme = "README.md"
+keywords = ["barcode", "scanner", "reed-solomon", "stillpost", "qr"]
+categories = ["encoding", "multimedia::images"]
+
+[dependencies]
