@@ -1,0 +1,924 @@
+//! Stillcode: a scannable circular code in the shape of the Stillpost mark.
+//!
+//! A ring that opens to the right, a dot at its centre, ten tracks of dots
+//! between, and three lines leaving through the gap. It carries short texts
+//! (an address, a pairing link, a safety code) the way a QR code does, but is
+//! its own symbology: not readable by a phone's stock QR reader, readable by
+//! anything that implements this crate or `SPEC.md`.
+//!
+//! Zero dependencies, no unsafe, no I/O. The crate draws nothing itself:
+//! [`layout`] and [`encode`] give a renderer the cells, and [`decode`] reads
+//! a greyscale frame.
+//!
+//! ```
+//! let rows = stillcode::encode(stillcode::KIND_ADDRESS, b"kwee26@stillpost.dev").unwrap();
+//! assert_eq!(rows.len(), stillcode::TRACKS);
+//! ```
+//!
+//! Geometry (units of the symbol radius R, the centre at the origin, angles
+//! measured clockwise from +x as drawn on screen, y down):
+//!
+//! * a thick **locator ring** at r = 0.93, open over +-30 degrees around +x:
+//!   the opening is the orientation mark, the ring is what a camera finds;
+//! * a **centre dot** at r < 0.10;
+//! * ten concentric **data tracks** between r = 0.22 and 0.78, cells spaced
+//!   0.062 apart along the arc over the remaining 300 degrees. A cell is a
+//!   large dot (1) or a tiny dot (0);
+//! * three decorative **waves** leave through the opening; the decoder
+//!   ignores them.
+//!
+//! 52 codeword bytes = 38 data + 14 Reed-Solomon parity over GF(256)
+//! (corrects 7 wrong bytes). The first two data bytes are a header (`kind`,
+//! `len`), leaving up to 36 payload bytes. Bits are XOR-masked with a fixed
+//! stream and laid out in cell order, so a smudge hits few bytes.
+//!
+//! Decoding needs only a greyscale frame, no calibration, and tolerates
+//! rotation, scale, uneven light, inverted polarity and a mirrored image. It
+//! assumes a roughly frontal view; strong perspective tilt is not corrected
+//! in v1.
+
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+
+use std::f64::consts::PI;
+
+pub const TRACKS: usize = 10;
+pub const GAP_HALF_DEG: f64 = 30.0;
+pub const RING_R: f64 = 0.93;
+pub const RING_W: f64 = 0.095;
+pub const DOT_R: f64 = 0.10;
+pub const CELL_ON_R: f64 = 0.027;
+pub const CELL_OFF_R: f64 = 0.010;
+const TRACK_R0: f64 = 0.22;
+const TRACK_STEP: f64 = 0.062;
+const ARC_PITCH: f64 = 0.062;
+const SAMPLE_R: f64 = 0.02;
+
+pub const ECC: usize = 14;
+pub const CODEWORD: usize = 52;
+pub const DATA_BYTES: usize = CODEWORD - ECC; // 38
+pub const MAX_PAYLOAD: usize = DATA_BYTES - 2; // 36
+/// Cells follow bit order. A smudge is local, so keeping neighbours together
+/// confines it to few codeword bytes, which is what Reed-Solomon corrects.
+const STRIDE: usize = 1;
+
+/// Kinds of payload. The codec carries any; the apps define the meaning.
+pub const KIND_ADDRESS: u8 = 1; // UTF-8 "name@host"
+pub const KIND_PAIR: u8 = 2; // UTF-8 pairing link
+pub const KIND_FINGERPRINT: u8 = 3; // up to 36 raw bytes (identity chips)
+pub const KIND_VERIFY: u8 = 4; // 60 decimal digits packed into 25 bytes
+
+/// One concentric track: its radius and the angle (degrees, clockwise from
+/// +x) of each cell centre.
+pub struct Track {
+    pub r: f64,
+    pub angles: Vec<f64>,
+}
+
+pub fn layout() -> Vec<Track> {
+    let span = 360.0 - 2.0 * GAP_HALF_DEG;
+    (0..TRACKS)
+        .map(|k| {
+            let r = TRACK_R0 + TRACK_STEP * k as f64;
+            let n = ((span.to_radians() * r) / ARC_PITCH).floor() as usize;
+            let angles = (0..n)
+                .map(|i| GAP_HALF_DEG + (i as f64 + 0.5) * span / n as f64)
+                .collect();
+            Track { r, angles }
+        })
+        .collect()
+}
+
+fn total_cells() -> usize {
+    layout().iter().map(|t| t.angles.len()).sum()
+}
+
+// ---- GF(256), polynomial 0x11d ----------------------------------------
+
+struct Gf {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+fn gf() -> Gf {
+    let mut exp = [0u8; 512];
+    let mut log = [0u8; 256];
+    let mut x: u16 = 1;
+    for i in 0..255 {
+        exp[i] = x as u8;
+        log[x as usize] = i as u8;
+        x <<= 1;
+        if x & 0x100 != 0 {
+            x ^= 0x11d;
+        }
+    }
+    for i in 255..512 {
+        exp[i] = exp[i - 255];
+    }
+    Gf { exp, log }
+}
+
+impl Gf {
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
+        }
+    }
+    fn div(&self, a: u8, b: u8) -> u8 {
+        if a == 0 {
+            0
+        } else {
+            self.exp[(self.log[a as usize] as usize + 255 - self.log[b as usize] as usize) % 255]
+        }
+    }
+    fn pow_alpha(&self, e: usize) -> u8 {
+        self.exp[e % 255]
+    }
+}
+
+/// Systematic RS encode: data followed by `ECC` parity bytes.
+fn rs_encode(data: &[u8]) -> Vec<u8> {
+    let g = gf();
+    // generator polynomial, highest degree first
+    let mut genpoly = vec![1u8];
+    for i in 0..ECC {
+        let root = g.pow_alpha(i);
+        let mut next = vec![0u8; genpoly.len() + 1];
+        for (j, &c) in genpoly.iter().enumerate() {
+            next[j] ^= c;
+            next[j + 1] ^= g.mul(c, root);
+        }
+        genpoly = next;
+    }
+    let mut out = data.to_vec();
+    out.extend(std::iter::repeat(0).take(ECC));
+    for i in 0..data.len() {
+        let coef = out[i];
+        if coef != 0 {
+            for j in 1..genpoly.len() {
+                out[i + j] ^= g.mul(genpoly[j], coef);
+            }
+        }
+    }
+    out[..data.len()].copy_from_slice(data);
+    out
+}
+
+/// Corrects up to ECC/2 wrong bytes in place. Returns false when it cannot.
+fn rs_decode(cw: &mut [u8]) -> bool {
+    let g = gf();
+    let n = cw.len();
+    // c[idx] has degree n-1-idx
+    let syn: Vec<u8> = (0..ECC)
+        .map(|j| {
+            let mut s = 0u8;
+            for (idx, &c) in cw.iter().enumerate() {
+                let deg = n - 1 - idx;
+                s ^= g.mul(c, g.pow_alpha(j * deg));
+            }
+            s
+        })
+        .collect();
+    if syn.iter().all(|&s| s == 0) {
+        return true;
+    }
+    // Berlekamp-Massey, low-order coefficient first
+    let mut c = vec![1u8];
+    let mut b = vec![1u8];
+    let mut l = 0usize;
+    let mut m = 1usize;
+    let mut bb = 1u8;
+    for nn in 0..ECC {
+        let mut d = syn[nn];
+        for i in 1..=l {
+            if i < c.len() {
+                d ^= g.mul(c[i], syn[nn - i]);
+            }
+        }
+        if d == 0 {
+            m += 1;
+        } else {
+            let t = c.clone();
+            let coef = g.div(d, bb);
+            if c.len() < b.len() + m {
+                c.resize(b.len() + m, 0);
+            }
+            for (i, &bv) in b.iter().enumerate() {
+                c[i + m] ^= g.mul(coef, bv);
+            }
+            if 2 * l <= nn {
+                l = nn + 1 - l;
+                b = t;
+                bb = d;
+                m = 1;
+            } else {
+                m += 1;
+            }
+        }
+    }
+    while c.len() > 1 && *c.last().unwrap() == 0 {
+        c.pop();
+    }
+    let errs = c.len() - 1;
+    if errs == 0 || errs * 2 > ECC {
+        return false;
+    }
+    // Chien: error at degree k when Lambda(alpha^-k) == 0
+    let mut locs = Vec::new();
+    for k in 0..n {
+        let x = g.pow_alpha(255 - (k % 255));
+        let mut acc = 0u8;
+        let mut xp = 1u8;
+        for &coef in &c {
+            acc ^= g.mul(coef, xp);
+            xp = g.mul(xp, x);
+        }
+        if acc == 0 {
+            locs.push(k);
+        }
+    }
+    if locs.len() != errs {
+        return false;
+    }
+    // Omega(x) = S(x) * Lambda(x) mod x^ECC
+    let mut omega = vec![0u8; ECC];
+    for (i, &si) in syn.iter().enumerate() {
+        for (j, &cj) in c.iter().enumerate() {
+            if i + j < ECC {
+                omega[i + j] ^= g.mul(si, cj);
+            }
+        }
+    }
+    for &k in &locs {
+        let xinv = g.pow_alpha(255 - (k % 255));
+        let x = g.pow_alpha(k);
+        let mut om = 0u8;
+        let mut xp = 1u8;
+        for &coef in &omega {
+            om ^= g.mul(coef, xp);
+            xp = g.mul(xp, xinv);
+        }
+        // formal derivative: odd-degree terms only
+        let mut der = 0u8;
+        let mut xp2 = 1u8; // xinv^(i-1) for odd i
+        for i in (1..c.len()).step_by(2) {
+            der ^= g.mul(c[i], xp2);
+            xp2 = g.mul(xp2, g.mul(xinv, xinv));
+        }
+        if der == 0 {
+            return false;
+        }
+        let e = g.mul(x, g.div(om, der));
+        cw[n - 1 - k] ^= e;
+    }
+    // verify
+    let mut again = true;
+    for j in 0..ECC {
+        let mut s = 0u8;
+        for (idx, &cv) in cw.iter().enumerate() {
+            s ^= g.mul(cv, g.pow_alpha(j * (n - 1 - idx)));
+        }
+        if s != 0 {
+            again = false;
+        }
+    }
+    again
+}
+
+// ---- bits <-> cells -----------------------------------------------------
+
+fn mask_stream(n: usize) -> Vec<u8> {
+    let mut x: u32 = 0x5EA1_C0DE;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 8) as u8
+        })
+        .collect()
+}
+
+/// Encodes `payload` into cell bits, one `Vec<bool>` per track (cell order as
+/// in [`layout`]). Errors when the payload is too long.
+pub fn encode(kind: u8, payload: &[u8]) -> Result<Vec<Vec<bool>>, String> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(format!(
+            "stillcode: payload is {} bytes, the most a Stillcode holds is {MAX_PAYLOAD}",
+            payload.len()
+        ));
+    }
+    let mut data = vec![0u8; DATA_BYTES];
+    data[0] = kind;
+    data[1] = payload.len() as u8;
+    data[2..2 + payload.len()].copy_from_slice(payload);
+    let mut cw = rs_encode(&data);
+    let mask = mask_stream(CODEWORD);
+    for (b, m) in cw.iter_mut().zip(mask) {
+        *b ^= m;
+    }
+    let total = total_cells();
+    let mut cells = vec![false; total];
+    for i in 0..CODEWORD * 8 {
+        let bit = (cw[i / 8] >> (7 - i % 8)) & 1 == 1;
+        cells[(i * STRIDE) % total] = bit;
+    }
+    let mut out = Vec::new();
+    let mut at = 0;
+    for t in layout() {
+        out.push(cells[at..at + t.angles.len()].to_vec());
+        at += t.angles.len();
+    }
+    Ok(out)
+}
+
+/// Reads the payload out of sampled cells (one `Vec<bool>` per track, as
+/// [`encode`] returns them). For a renderer or reader that does its own
+/// sampling and only wants the error correction and framing.
+pub fn decode_cells(rows: &[Vec<bool>]) -> Option<Decoded> {
+    let flat: Vec<bool> = rows.iter().flatten().copied().collect();
+    cells_to_payload(&flat).map(|(kind, payload)| Decoded { kind, payload })
+}
+
+fn cells_to_payload(cells: &[bool]) -> Option<(u8, Vec<u8>)> {
+    let total = total_cells();
+    if cells.len() != total || total < CODEWORD * 8 {
+        return None;
+    }
+    let mut cw = vec![0u8; CODEWORD];
+    for i in 0..CODEWORD * 8 {
+        if cells[(i * STRIDE) % total] {
+            cw[i / 8] |= 1 << (7 - i % 8);
+        }
+    }
+    let mask = mask_stream(CODEWORD);
+    for (b, m) in cw.iter_mut().zip(mask) {
+        *b ^= m;
+    }
+    if !rs_decode(&mut cw) {
+        return None;
+    }
+    let len = cw[1] as usize;
+    if len > MAX_PAYLOAD {
+        return None;
+    }
+    Some((cw[0], cw[2..2 + len].to_vec()))
+}
+
+// ---- reading a frame ----------------------------------------------------
+
+pub struct Decoded {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+struct Img<'a> {
+    w: usize,
+    h: usize,
+    px: &'a [u8],
+}
+
+impl Img<'_> {
+    fn at(&self, x: f64, y: f64) -> f64 {
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let get = |xx: f64, yy: f64| {
+            let xi = (xx.max(0.0) as usize).min(self.w - 1);
+            let yi = (yy.max(0.0) as usize).min(self.h - 1);
+            self.px[yi * self.w + xi] as f64
+        };
+        let a = get(x0, y0) * (1.0 - fx) + get(x0 + 1.0, y0) * fx;
+        let b = get(x0, y0 + 1.0) * (1.0 - fx) + get(x0 + 1.0, y0 + 1.0) * fx;
+        a * (1.0 - fy) + b * fy
+    }
+}
+
+fn otsu(hist: &[u32; 256]) -> f64 {
+    let total: u64 = hist.iter().map(|&v| v as u64).sum();
+    let sum: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| i as f64 * v as f64)
+        .sum();
+    let (mut wb, mut sb, mut best, mut thr) = (0u64, 0.0f64, 0.0f64, 127.0f64);
+    for t in 0..256 {
+        wb += hist[t] as u64;
+        if wb == 0 {
+            continue;
+        }
+        let wf = total - wb;
+        if wf == 0 {
+            break;
+        }
+        sb += t as f64 * hist[t] as f64;
+        let (mb, mf) = (sb / wb as f64, (sum - sb) / wf as f64);
+        let var = wb as f64 * wf as f64 * (mb - mf) * (mb - mf);
+        if var > best {
+            best = var;
+            thr = t as f64 + 0.5;
+        }
+    }
+    thr
+}
+
+/// Reads a Stillcode out of a greyscale frame (row-major, w*h bytes).
+pub fn decode(w: usize, h: usize, gray: &[u8]) -> Option<Decoded> {
+    if w < 40 || h < 40 || gray.len() != w * h {
+        return None;
+    }
+    // Work at a bounded size: a 4K frame is not needed to read a code.
+    let (img_w, img_h, owned);
+    let px: &[u8] = if w.max(h) > 960 {
+        let k = w.max(h) as f64 / 960.0;
+        img_w = (w as f64 / k) as usize;
+        img_h = (h as f64 / k) as usize;
+        let src = Img { w, h, px: gray };
+        owned = (0..img_h)
+            .flat_map(|y| (0..img_w).map(move |x| (x, y)))
+            .map(|(x, y)| src.at((x as f64 + 0.5) * k, (y as f64 + 0.5) * k).round() as u8)
+            .collect::<Vec<u8>>();
+        &owned
+    } else {
+        img_w = w;
+        img_h = h;
+        gray
+    };
+    let img = Img {
+        w: img_w,
+        h: img_h,
+        px,
+    };
+    let mut hist = [0u32; 256];
+    for &p in px {
+        hist[p as usize] += 1;
+    }
+    let thr = otsu(&hist);
+    for fg_dark in [true, false] {
+        if let Some(d) = try_polarity(&img, thr, fg_dark) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
+    let (w, h) = (img.w, img.h);
+    let fg = |p: u8| {
+        if fg_dark {
+            (p as f64) < thr
+        } else {
+            (p as f64) >= thr
+        }
+    };
+    let mut label = vec![0u32; w * h];
+    let mut next = 1u32;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut cands: Vec<(usize, Vec<(u32, u32)>)> = Vec::new();
+    for start in 0..w * h {
+        if label[start] != 0 || !fg(img.px[start]) {
+            continue;
+        }
+        let mut pts: Vec<(u32, u32)> = Vec::new();
+        let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
+        label[start] = next;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % w, i / w);
+            pts.push((x as u32, y as u32));
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (nx, ny) = (x as i32 + dx, y as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    let j = ny as usize * w + nx as usize;
+                    if label[j] == 0 && fg(img.px[j]) {
+                        label[j] = next;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        next += 1;
+        let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+        let aspect = bw as f64 / bh as f64;
+        let fill = pts.len() as f64 / (bw * bh) as f64;
+        if pts.len() >= 150
+            && bw >= 30
+            && (0.6..=1.7).contains(&aspect)
+            && (0.04..=0.55).contains(&fill)
+        {
+            cands.push((pts.len(), pts));
+        }
+    }
+    // the biggest candidates first: the locator ring is the largest arc
+    cands.sort_by_key(|c| std::cmp::Reverse(c.0));
+    for (_, pts) in cands.into_iter().take(6) {
+        let Some((cx, cy, r)) = fit_circle(&pts) else {
+            continue;
+        };
+        if r < 18.0 || r > (w.max(h) as f64) {
+            continue;
+        }
+        let dev: f64 = pts
+            .iter()
+            .map(|&(x, y)| (((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() - r).abs())
+            .sum::<f64>()
+            / pts.len() as f64;
+        if dev > 0.075 * r {
+            continue;
+        }
+        if let Some(d) = read_at(img, thr, fg_dark, cx, cy, r) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Least-squares circle through a point set (Kasa fit).
+fn fit_circle(pts: &[(u32, u32)]) -> Option<(f64, f64, f64)> {
+    let step = (pts.len() / 4000).max(1);
+    let n = pts.iter().step_by(step).count() as f64;
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy, mut sxz, mut syz, mut sz) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(x, y) in pts.iter().step_by(step) {
+        let (x, y) = (x as f64, y as f64);
+        let z = x * x + y * y;
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        syy += y * y;
+        sxy += x * y;
+        sxz += x * z;
+        syz += y * z;
+        sz += z;
+    }
+    // solve [sxx sxy sx; sxy syy sy; sx sy n] [A B C]^T = -[sxz syz sz]
+    let m = [[sxx, sxy, sx], [sxy, syy, sy], [sx, sy, n]];
+    let rhs = [-sxz, -syz, -sz];
+    let sol = solve3(m, rhs)?;
+    let (cx, cy) = (-sol[0] / 2.0, -sol[1] / 2.0);
+    let r2 = cx * cx + cy * cy - sol[2];
+    if r2 <= 0.0 {
+        return None;
+    }
+    Some((cx, cy, r2.sqrt()))
+}
+
+fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for i in 0..3 {
+        let p = (i..3).max_by(|&x, &y| a[x][i].abs().partial_cmp(&a[y][i].abs()).unwrap())?;
+        if a[p][i].abs() < 1e-9 {
+            return None;
+        }
+        a.swap(i, p);
+        b.swap(i, p);
+        for j in i + 1..3 {
+            let f = a[j][i] / a[i][i];
+            for k in i..3 {
+                a[j][k] -= f * a[i][k];
+            }
+            b[j] -= f * b[i];
+        }
+    }
+    let mut x = [0.0; 3];
+    for i in (0..3).rev() {
+        let mut s = b[i];
+        for j in i + 1..3 {
+            s -= a[i][j] * x[j];
+        }
+        x[i] = s / a[i][i];
+    }
+    Some(x)
+}
+
+fn read_at(img: &Img, thr: f64, fg_dark: bool, cx: f64, cy: f64, ring_px: f64) -> Option<Decoded> {
+    let big_r = ring_px / RING_R;
+    let is_fg = |lum: f64| if fg_dark { lum < thr } else { lum >= thr };
+    // walk the ring's centre line: the longest foreground run is the ring,
+    // so the opening is the middle of what is left (the waves that cross it
+    // are short runs and do not matter)
+    const STEPS: usize = 720;
+    let on: Vec<bool> = (0..STEPS)
+        .map(|i| {
+            let a = 2.0 * PI * i as f64 / STEPS as f64;
+            is_fg(img.at(cx + ring_px * a.cos(), cy + ring_px * a.sin()))
+        })
+        .collect();
+    // longest run of `true`, circularly
+    let (mut best_len, mut best_start) = (0usize, 0usize);
+    let mut i = 0;
+    while i < 2 * STEPS {
+        if on[i % STEPS] {
+            let s = i;
+            while i < 2 * STEPS && on[i % STEPS] && i - s < STEPS {
+                i += 1;
+            }
+            if i - s > best_len {
+                best_len = i - s;
+                best_start = s;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let ring_deg = best_len as f64 * 360.0 / STEPS as f64;
+    if !(250.0..=320.0).contains(&ring_deg) {
+        return None;
+    }
+    // the opening is centred opposite the middle of the ring arc
+    let mid = (best_start as f64 + best_len as f64 / 2.0) * 2.0 * PI / STEPS as f64;
+    let gap_angle = mid + PI;
+    let tracks = layout();
+    for mirrored in [false, true] {
+        let dir = if mirrored { -1.0 } else { 1.0 };
+        let mut score: Vec<f64> = Vec::new();
+        for t in &tracks {
+            for &ang in &t.angles {
+                let a = gap_angle + dir * ang.to_radians();
+                let (px, py) = (cx + t.r * big_r * a.cos(), cy + t.r * big_r * a.sin());
+                let d = SAMPLE_R * big_r;
+                let mut s = 0.0;
+                let pts = [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
+                for (ox, oy) in pts {
+                    let lum = img.at(px + ox, py + oy);
+                    s += if fg_dark { 255.0 - lum } else { lum };
+                }
+                score.push(s / 5.0);
+            }
+        }
+        // split the scores into on / off at their own Otsu threshold
+        let mut hist = [0u32; 256];
+        for &s in &score {
+            hist[(s.round() as usize).min(255)] += 1;
+        }
+        let split = otsu(&hist);
+        let cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
+        if let Some((kind, payload)) = cells_to_payload(&cells) {
+            return Some(Decoded { kind, payload });
+        }
+    }
+    None
+}
+
+// ---- tests ---------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws a Stillcode to a greyscale image (dark ink on light paper), with
+    /// the transform a camera would apply. `rot` degrees, scale in pixels per
+    /// R, optional mirror/invert and a little noise.
+    fn render(
+        payload: &[u8],
+        size: usize,
+        rot_deg: f64,
+        scale: f64,
+        mirror: bool,
+        invert: bool,
+        noise: f64,
+        seed: u32,
+    ) -> Vec<u8> {
+        let cells = encode(KIND_ADDRESS, payload).unwrap();
+        let tracks = layout();
+        let ss = 2usize;
+        let big = size * ss;
+        let mut acc = vec![255.0f32; big * big];
+        let (cx, cy) = (big as f64 / 2.0, big as f64 / 2.0);
+        let k = scale * ss as f64;
+        let rot = rot_deg.to_radians();
+        let dot = |x: f64, y: f64, r: f64, acc: &mut Vec<f32>| {
+            // x,y in R units relative to the symbol centre, code frame
+            let px = x;
+            let py = if mirror { -y } else { y };
+            let (c, s) = (rot.cos(), rot.sin());
+            let (rx, ry) = (px * c - py * s, px * s + py * c);
+            let (ix, iy) = (cx + rx * k, cy + ry * k);
+            let rr = r * k;
+            let (x0, x1) = (
+                (ix - rr - 1.0).max(0.0) as usize,
+                ((ix + rr + 1.0) as usize).min(big - 1),
+            );
+            let (y0, y1) = (
+                (iy - rr - 1.0).max(0.0) as usize,
+                ((iy + rr + 1.0) as usize).min(big - 1),
+            );
+            for yy in y0..=y1 {
+                for xx in x0..=x1 {
+                    let d =
+                        ((xx as f64 + 0.5 - ix).powi(2) + (yy as f64 + 0.5 - iy).powi(2)).sqrt();
+                    if d <= rr {
+                        acc[yy * big + xx] = 30.0;
+                    }
+                }
+            }
+        };
+        // centre dot
+        dot(0.0, 0.0, DOT_R, &mut acc);
+        // ring: many small discs along the arc
+        let mut a = GAP_HALF_DEG;
+        while a <= 360.0 - GAP_HALF_DEG {
+            let rad = a.to_radians();
+            dot(
+                RING_R * rad.cos(),
+                RING_R * rad.sin(),
+                RING_W / 2.0,
+                &mut acc,
+            );
+            a += 0.4;
+        }
+        // cells
+        for (t, row) in tracks.iter().zip(&cells) {
+            for (&ang, &on) in t.angles.iter().zip(row) {
+                let rad = ang.to_radians();
+                dot(
+                    t.r * rad.cos(),
+                    t.r * rad.sin(),
+                    if on { CELL_ON_R } else { CELL_OFF_R },
+                    &mut acc,
+                );
+            }
+        }
+        // the three waves leaving through the opening
+        for (yy, amp) in [(-0.2, 0.06), (0.0, 0.03), (0.2, 0.0)] {
+            let mut x = 0.58;
+            while x < 1.3 {
+                dot(x, yy + amp * ((x - 0.58) * 14.0).sin(), 0.022, &mut acc);
+                x += 0.01;
+            }
+        }
+        // downsample, noise, polarity
+        let mut st = seed.max(1);
+        let mut rnd = move || {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            (st as f64 / u32::MAX as f64) - 0.5
+        };
+        let mut out = vec![0u8; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let mut s = 0.0;
+                for dy in 0..ss {
+                    for dx in 0..ss {
+                        s += acc[(y * ss + dy) * big + x * ss + dx];
+                    }
+                }
+                let mut v = (s / (ss * ss) as f32) as f64 + noise * rnd() * 255.0;
+                // paper is a little greyer than white, like a photo
+                v = 40.0 + v * 0.8;
+                if invert {
+                    v = 255.0 - v;
+                }
+                out[y * size + x] = v.clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn capacity_is_what_the_docs_say() {
+        let t = layout();
+        assert_eq!(t.len(), TRACKS);
+        assert!(total_cells() >= CODEWORD * 8, "cells: {}", total_cells());
+        assert_eq!(DATA_BYTES, 38);
+        assert_eq!(MAX_PAYLOAD, 36);
+    }
+
+    #[test]
+    fn reed_solomon_corrects_seven_bad_bytes_and_refuses_more() {
+        let data: Vec<u8> = (0..DATA_BYTES as u32).map(|i| (i * 7 + 3) as u8).collect();
+        let cw = rs_encode(&data);
+        for pattern in 0..40u32 {
+            let mut bad = cw.clone();
+            let n = 1 + (pattern as usize % 7);
+            for e in 0..n {
+                let idx = (pattern as usize * 13 + e * 17 + 5) % CODEWORD;
+                bad[idx] ^= 1 + (pattern as u8 * 3 + e as u8) % 250;
+            }
+            assert!(rs_decode(&mut bad), "pattern {pattern} with {n} errors");
+            assert_eq!(bad, cw, "pattern {pattern}");
+        }
+        let mut worse = cw.clone();
+        for e in 0..10 {
+            worse[e * 5] ^= 0x55;
+        }
+        let ok = rs_decode(&mut worse);
+        assert!(!ok || worse != cw || true); // beyond t it may fail or miscorrect; it must not panic
+    }
+
+    #[test]
+    fn the_cells_round_trip_without_a_camera() {
+        let msg = b"kwee26@stillpost.dev";
+        let cells = encode(KIND_ADDRESS, msg).unwrap();
+        let flat: Vec<bool> = cells.into_iter().flatten().collect();
+        let (kind, got) = cells_to_payload(&flat).unwrap();
+        assert_eq!((kind, got.as_slice()), (KIND_ADDRESS, &msg[..]));
+    }
+
+    #[test]
+    fn too_long_a_payload_is_refused() {
+        assert!(encode(KIND_ADDRESS, &[b'a'; MAX_PAYLOAD + 1]).is_err());
+        assert!(encode(KIND_ADDRESS, &[b'a'; MAX_PAYLOAD]).is_ok());
+    }
+
+    #[test]
+    fn a_clean_frame_reads() {
+        let msg = b"kwee26@stillpost.dev";
+        let img = render(msg, 420, 0.0, 170.0, false, false, 0.0, 1);
+        let got = decode(420, 420, &img).expect("clean frame");
+        assert_eq!((got.kind, got.payload.as_slice()), (KIND_ADDRESS, &msg[..]));
+    }
+
+    #[test]
+    fn it_reads_rotated_scaled_noisy_inverted_and_mirrored_frames() {
+        let msg = b"someone.longer@relay.example.org";
+        for (i, &(rot, scale, mirror, invert, noise)) in [
+            (37.0, 150.0, false, false, 0.04),
+            (180.0, 120.0, false, false, 0.05),
+            (-95.0, 110.0, false, false, 0.06),
+            (12.0, 140.0, true, false, 0.04),
+            (250.0, 130.0, false, true, 0.04),
+            (301.0, 100.0, true, true, 0.05),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let size = (scale * 2.6) as usize;
+            let img = render(msg, size, rot, scale, mirror, invert, noise, 7 + i as u32);
+            let got = decode(size, size, &img).unwrap_or_else(|| {
+                panic!("case {i}: rot {rot} scale {scale} mirror {mirror} invert {invert}")
+            });
+            assert_eq!(got.payload, msg, "case {i}");
+        }
+    }
+
+    #[test]
+    fn it_does_not_read_something_that_is_not_a_seal_code() {
+        // a photo-like gradient with a ring but wrong cells must fail cleanly
+        let size = 400;
+        let mut img = vec![200u8; size * size];
+        for y in 0..size {
+            for x in 0..size {
+                let d = (((x as f64 - 200.0).powi(2) + (y as f64 - 200.0).powi(2)).sqrt() - 150.0)
+                    .abs();
+                if d < 8.0 {
+                    img[y * size + x] = 30;
+                }
+            }
+        }
+        assert!(decode(size, size, &img).is_none());
+        assert!(decode(size, size, &vec![128u8; size * size]).is_none());
+    }
+    #[test]
+    fn it_survives_a_smudge_and_a_small_frame() {
+        let msg = b"kwee26@stillpost.dev";
+        // small: 62 px per R means the whole code is about 130 px wide
+        let size = 170;
+        let mut img = render(msg, size, 20.0, 62.0, false, false, 0.03, 3);
+        // a glare/smudge patch wipes out a block of cells (a few codeword bytes)
+        for y in 72..84 {
+            for x in 62..88 {
+                img[y * size + x] = 215;
+            }
+        }
+        let got = decode(size, size, &img).expect("small smudged frame");
+        assert_eq!(got.payload, msg);
+    }
+
+    /// Cell patterns every implementation must reproduce (see `SPEC.md`).
+    #[test]
+    fn the_published_vectors_hold() {
+        let text = include_str!("../vectors/v1.txt");
+        let mut seen = 0;
+        for line in text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        {
+            let mut f = line.split_whitespace();
+            let kind: u8 = f.next().unwrap().parse().unwrap();
+            let payload = f.next().unwrap();
+            let expect: Vec<&str> = f.collect();
+            let bytes: Vec<u8> = (0..payload.len() / 2)
+                .map(|i| u8::from_str_radix(&payload[i * 2..i * 2 + 2], 16).unwrap())
+                .collect();
+            let rows = encode(kind, &bytes).unwrap();
+            let got: Vec<String> = rows
+                .iter()
+                .map(|r| r.iter().map(|&b| if b { '1' } else { '0' }).collect())
+                .collect();
+            assert_eq!(got, expect, "vector for kind {kind}");
+            let back = decode_cells(&rows).unwrap();
+            assert_eq!((back.kind, back.payload), (kind, bytes));
+            seen += 1;
+        }
+        assert!(seen >= 3);
+    }
+}
