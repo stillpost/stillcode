@@ -1011,12 +1011,18 @@ fn sample_scores(
     gap: f64,
     dir: f64,
     tracks: &[Track],
+    g: [f64; 3],
 ) -> Vec<f64> {
     let map = |rho: f64, a: f64, ox: f64, oy: f64| {
         let (ux, uy) = (rho * a.cos() + ox, rho * a.sin() + oy);
+        // lens distortion: radial scaling that grows (or shrinks) with distance
+        let k = 1.0 + g[2] * (ux * ux + uy * uy);
+        let (ux, uy) = (ux * k, uy * k);
+        // a projective map: g[0], g[1] are the perspective part (0, 0 = affine)
+        let w = (1.0 + g[0] * ux + g[1] * uy).max(0.3);
         (
-            cx + t[0][0] * ux + t[0][1] * uy,
-            cy + t[1][0] * ux + t[1][1] * uy,
+            cx + (t[0][0] * ux + t[0][1] * uy) / w,
+            cy + (t[1][0] * ux + t[1][1] * uy) / w,
         )
     };
     let d = SAMPLE_R / RING_R;
@@ -1072,9 +1078,10 @@ fn refine(
     tracks: &[Track],
 ) -> Option<(u8, Vec<u8>)> {
     let r = (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt();
-    // dx, dy (in ring radii), rotation (rad), then a 2x2 tweak of the map
-    let mut p = [0.0f64; 7];
-    let eval = |p: &[f64; 7]| {
+    // dx, dy (in ring radii), rotation (rad), a 2x2 tweak of the map, the two
+    // perspective terms, then one lens-distortion term
+    let p = [0.0f64; 10];
+    let eval = |p: &[f64; 10]| {
         let tt = [
             [
                 t[0][0] * (1.0 + p[3]) + t[0][1] * p[5],
@@ -1094,32 +1101,58 @@ fn refine(
             gap + p[2],
             dir,
             tracks,
+            [p[7], p[8], p[9]],
         )
     };
-    let mut score = eval(&p);
-    let mut best = clarity(&score);
-    let mut steps = [0.03f64; 7];
-    for _round in 0..5 {
-        for i in 0..7 {
-            for sgn in [1.0, -1.0] {
-                let mut q = p;
-                q[i] += sgn * steps[i];
-                let sc = eval(&q);
-                let f = clarity(&sc);
-                if f > best + 1e-9 {
-                    best = f;
-                    p = q;
-                    score = sc;
-                    let (_, cells) = split_cells(&score);
-                    if let Some(hit) = cells_to_payload(&cells) {
-                        return Some(hit);
+    // The opening's direction, measured from a perspective-skewed ring, can
+    // be many degrees out: also scan the rotation coarsely and search from
+    // the best of those as well as from the measured one.
+    let mut scan = (f64::MIN, 0.0f64);
+    for k in -12..=12 {
+        let mut q = p;
+        q[2] = (k as f64 * 2.0).to_radians();
+        let f = clarity(&eval(&q));
+        if f > scan.0 {
+            scan = (f, q[2]);
+        }
+    }
+    let mut starts = vec![0.0f64];
+    if scan.1.abs() > 1.0f64.to_radians() {
+        starts.push(scan.1);
+    }
+    for rot in starts {
+        let mut p = [0.0f64; 10];
+        p[2] = rot;
+        let mut score = eval(&p);
+        let mut best = clarity(&score);
+        let (_, cells) = split_cells(&score);
+        if let Some(hit) = cells_to_payload(&cells) {
+            return Some(hit);
+        }
+        let mut steps = [0.04f64; 10];
+        steps[2] = 0.02;
+        for _round in 0..6 {
+            for i in 0..10 {
+                for sgn in [1.0, -1.0] {
+                    let mut q = p;
+                    q[i] += sgn * steps[i];
+                    let sc = eval(&q);
+                    let f = clarity(&sc);
+                    if f > best + 1e-9 {
+                        best = f;
+                        p = q;
+                        score = sc;
+                        let (_, cells) = split_cells(&score);
+                        if let Some(hit) = cells_to_payload(&cells) {
+                            return Some(hit);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-        }
-        for st in &mut steps {
-            *st *= 0.65;
+            for st in &mut steps {
+                *st *= 0.7;
+            }
         }
     }
     None
@@ -1143,7 +1176,17 @@ fn read_at_conf(
     let mut conf = 0.0f64;
     for mirrored in [false, true] {
         let dir = if mirrored { -1.0 } else { 1.0 };
-        let score = sample_scores(img, fg_dark, cx, cy, t, gap_angle, dir, &tracks);
+        let score = sample_scores(
+            img,
+            fg_dark,
+            cx,
+            cy,
+            t,
+            gap_angle,
+            dir,
+            &tracks,
+            [0.0, 0.0, 0.0],
+        );
         let (split, _) = split_cells(&score);
         let mut cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
         if let Some((kind, payload)) = cells_to_payload(&cells) {
