@@ -998,6 +998,133 @@ fn read_at(
     read_at_conf(img, thr, fg_dark, cx, cy, t).0
 }
 
+/// Brightness ("ink-ness") of every cell, sampled through the map `t` from a
+/// symbol centred at (cx, cy), with the opening at `gap` and the cell order
+/// running in direction `dir`.
+#[allow(clippy::too_many_arguments)]
+fn sample_scores(
+    img: &Img,
+    fg_dark: bool,
+    cx: f64,
+    cy: f64,
+    t: [[f64; 2]; 2],
+    gap: f64,
+    dir: f64,
+    tracks: &[Track],
+) -> Vec<f64> {
+    let map = |rho: f64, a: f64, ox: f64, oy: f64| {
+        let (ux, uy) = (rho * a.cos() + ox, rho * a.sin() + oy);
+        (
+            cx + t[0][0] * ux + t[0][1] * uy,
+            cy + t[1][0] * ux + t[1][1] * uy,
+        )
+    };
+    let d = SAMPLE_R / RING_R;
+    let pts = [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
+    let mut score = Vec::with_capacity(total_cells());
+    for tr in tracks {
+        for &ang in &tr.angles {
+            let a = gap + dir * ang.to_radians();
+            let rho = tr.r / RING_R;
+            let mut s = 0.0;
+            for (ox, oy) in pts {
+                let (sx, sy) = map(rho, a, ox, oy);
+                let lum = img.at(sx, sy);
+                s += if fg_dark { 255.0 - lum } else { lum };
+            }
+            score.push(s / 5.0);
+        }
+    }
+    score
+}
+
+/// Splits scores into on/off at their own Otsu threshold.
+fn split_cells(score: &[f64]) -> (f64, Vec<bool>) {
+    let mut hist = [0u32; 256];
+    for &s in score {
+        hist[(s.round() as usize).min(255)] += 1;
+    }
+    let split = otsu(&hist);
+    (split, score.iter().map(|&s| s >= split).collect())
+}
+
+/// How decisively the cells fall on either side of the split: higher when
+/// the sampling grid sits on the cells, lower when it is off them.
+fn clarity(score: &[f64]) -> f64 {
+    let (split, _) = split_cells(score);
+    score.iter().map(|&s| (s - split).abs()).sum::<f64>() / score.len() as f64
+}
+
+/// A tilted phone view is a perspective, which the ring's ellipse only
+/// approximates, so the sampling grid can sit a little off the cells while
+/// every cell still looks crisp. Nudge the centre, the rotation and the
+/// shape to maximise how decisive the cells are, and let the error-correcting
+/// code judge each improvement.
+#[allow(clippy::too_many_arguments)]
+fn refine(
+    img: &Img,
+    fg_dark: bool,
+    cx: f64,
+    cy: f64,
+    t: [[f64; 2]; 2],
+    gap: f64,
+    dir: f64,
+    tracks: &[Track],
+) -> Option<(u8, Vec<u8>)> {
+    let r = (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt();
+    // dx, dy (in ring radii), rotation (rad), then a 2x2 tweak of the map
+    let mut p = [0.0f64; 7];
+    let eval = |p: &[f64; 7]| {
+        let tt = [
+            [
+                t[0][0] * (1.0 + p[3]) + t[0][1] * p[5],
+                t[0][0] * p[4] + t[0][1] * (1.0 + p[6]),
+            ],
+            [
+                t[1][0] * (1.0 + p[3]) + t[1][1] * p[5],
+                t[1][0] * p[4] + t[1][1] * (1.0 + p[6]),
+            ],
+        ];
+        sample_scores(
+            img,
+            fg_dark,
+            cx + p[0] * r,
+            cy + p[1] * r,
+            tt,
+            gap + p[2],
+            dir,
+            tracks,
+        )
+    };
+    let mut score = eval(&p);
+    let mut best = clarity(&score);
+    let mut steps = [0.03f64; 7];
+    for _round in 0..5 {
+        for i in 0..7 {
+            for sgn in [1.0, -1.0] {
+                let mut q = p;
+                q[i] += sgn * steps[i];
+                let sc = eval(&q);
+                let f = clarity(&sc);
+                if f > best + 1e-9 {
+                    best = f;
+                    p = q;
+                    score = sc;
+                    let (_, cells) = split_cells(&score);
+                    if let Some(hit) = cells_to_payload(&cells) {
+                        return Some(hit);
+                    }
+                    break;
+                }
+            }
+        }
+        for st in &mut steps {
+            *st *= 0.65;
+        }
+    }
+    None
+}
+
 /// Like `read_at`, and also how clearly the cells could be made out (0..1):
 /// the share whose brightness sits clearly on one side of the on/off split.
 /// A scanner shows it as progress while a code is blurry or washed out.
@@ -1009,14 +1136,6 @@ fn read_at_conf(
     cy: f64,
     t: [[f64; 2]; 2],
 ) -> (Option<Decoded>, f64) {
-    // a point at radius `rho` (1 = the ring) and angle `a`, offset by (ox, oy) in the same units
-    let map = |rho: f64, a: f64, ox: f64, oy: f64| {
-        let (ux, uy) = (rho * a.cos() + ox, rho * a.sin() + oy);
-        (
-            cx + t[0][0] * ux + t[0][1] * uy,
-            cy + t[1][0] * ux + t[1][1] * uy,
-        )
-    };
     let Some(gap_angle) = ring_gap(img, thr, fg_dark, cx, cy, t) else {
         return (None, 0.0);
     };
@@ -1024,28 +1143,8 @@ fn read_at_conf(
     let mut conf = 0.0f64;
     for mirrored in [false, true] {
         let dir = if mirrored { -1.0 } else { 1.0 };
-        let mut score: Vec<f64> = Vec::new();
-        for t in &tracks {
-            for &ang in &t.angles {
-                let a = gap_angle + dir * ang.to_radians();
-                let rho = t.r / RING_R;
-                let d = SAMPLE_R / RING_R;
-                let mut s = 0.0;
-                let pts = [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
-                for (ox, oy) in pts {
-                    let (sx, sy) = map(rho, a, ox, oy);
-                    let lum = img.at(sx, sy);
-                    s += if fg_dark { 255.0 - lum } else { lum };
-                }
-                score.push(s / 5.0);
-            }
-        }
-        // split the scores into on / off at their own Otsu threshold
-        let mut hist = [0u32; 256];
-        for &s in &score {
-            hist[(s.round() as usize).min(255)] += 1;
-        }
-        let split = otsu(&hist);
+        let score = sample_scores(img, fg_dark, cx, cy, t, gap_angle, dir, &tracks);
+        let (split, _) = split_cells(&score);
         let mut cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
         if let Some((kind, payload)) = cells_to_payload(&cells) {
             return (Some(Decoded { kind, payload }), 1.0);
@@ -1079,6 +1178,10 @@ fn read_at_conf(
             cells[i] = !cells[i];
         }
         if let Some((kind, payload)) = hit {
+            return (Some(Decoded { kind, payload }), 1.0);
+        }
+        // crisp but not reading: the grid may sit slightly off the cells
+        if let Some((kind, payload)) = refine(img, fg_dark, cx, cy, t, gap_angle, dir, &tracks) {
             return (Some(Decoded { kind, payload }), 1.0);
         }
         let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);

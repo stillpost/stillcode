@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.8
+
+- Alignment refinement: a tilted phone view is a perspective that the ring's ellipse only approximates, so the sampling grid could sit slightly off the cells while every cell still looked crisp (high `conf`, no read). When the cells look crisp but do not decode, the decoder now nudges the centre, rotation and shape to maximise how decisive the cells are and lets the error-correcting code judge each improvement. Tilts up to about 30% read, up from about 15%.
+- `conf` measures how crisp the cells are, not whether the grid is aligned: it can be high on a frame that does not read.
+
 ## 0.1.7
 
 - Soft retry: when the cells do not form a valid codeword, the weakest cells (brightness nearest the on/off split) are flipped singly and in pairs and the error-correcting code judges each try. Only a valid codeword is ever accepted.
