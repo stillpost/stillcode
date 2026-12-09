@@ -45,8 +45,9 @@ capacity is 416 cells (52 bytes).
 | kind | Payload | Reads as |
 |---|---|---|
 | 1 | UTF-8 `name@host` | `stillpost://name@host` |
-| 2 | UTF-8 `host\|code` | `stillpost://pair?host=<host>&code=<code>` (the Stillpost device-pairing link) |
+| 2 | UTF-8 `host\|code` (long form; use kind 5 when the code is 32 characters and the host fits) | `stillpost://pair?host=<host>&code=<code>` (the Stillpost device-pairing link) |
 | 3 | up to 36 raw bytes | identity chip (a fingerprint prefix); display only |
+| 5 | 20 bytes (the pairing code: 32 Crockford base32 characters `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 5 bits each), then the UTF-8 host, at most 16 bytes | `stillpost://pair?host=<host>&code=<code as eight groups of four, dash-separated>` |
 | 4 | 60 decimal digits as a 25-byte big-endian integer | `stillpost:verify:<60 digits>` (the safety code) |
 
 A reader that sees an unknown kind MUST ignore the code.
