@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.6
+
+- More retry variants for hard frames: percentile contrast stretch, a slight soften for over-sharpened or noisy frames, and sharpening after each contrast fix.
+
 ## 0.1.5
 
 - Washed-out and glary frames: when a plain read fails, the decoder and `locate()` normalise local contrast (subtract the local mean, stretch the spread) before sharpening, so ink and paper a few percent apart still read.

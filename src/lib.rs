@@ -551,15 +551,66 @@ fn local_norm(w: usize, h: usize, px: &[u8], radius: usize) -> Vec<u8> {
         .collect()
 }
 
-/// The frame variants tried, in order, when the plain read fails.
+/// Stretch the 1st..99th percentile of the brightness to the full range: a
+/// flat, low-contrast frame (fog, glare, a dim screen) regains its spread.
+fn stretch(px: &[u8]) -> Vec<u8> {
+    let mut hist = [0u32; 256];
+    for &p in px {
+        hist[p as usize] += 1;
+    }
+    let n = px.len() as u32;
+    let pct = |frac: u32| {
+        let (mut acc, mut v) = (0u32, 0usize);
+        while v < 255 {
+            acc += hist[v];
+            if acc * 100 >= n * frac {
+                break;
+            }
+            v += 1;
+        }
+        v as f32
+    };
+    let (lo, hi) = (pct(1), pct(99));
+    let g = 255.0 / (hi - lo).max(8.0);
+    px.iter()
+        .map(|&p| ((p as f32 - lo) * g).clamp(0.0, 255.0) as u8)
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Fix {
+    /// local contrast normalisation (radius from the frame size)
+    Norm,
+    /// percentile stretch
+    Stretch,
+    /// a slight blur: calms the halos and grain of an over-sharpened or noisy frame
+    Soften,
+    /// plain, so only the sharpening below applies
+    Plain,
+}
+
+/// The frame variants tried, in order, when the plain read fails: a contrast
+/// fix (or none) and then an unsharp mask of the given radius (0 = none).
 fn variants(w: usize, h: usize, px: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     let r = (w.max(h) / 10).max(8);
-    let steps: [(usize, usize); 6] = [(r, 0), (r, 2), (r, 4), (0, 2), (0, 4), (0, 7)];
-    steps.into_iter().map(move |(norm, sharp)| {
-        let base = if norm > 0 {
-            local_norm(w, h, px, norm)
-        } else {
-            px.to_vec()
+    let steps: [(Fix, usize); 10] = [
+        (Fix::Norm, 0),
+        (Fix::Norm, 2),
+        (Fix::Stretch, 0),
+        (Fix::Soften, 0),
+        (Fix::Norm, 4),
+        (Fix::Stretch, 3),
+        (Fix::Plain, 2),
+        (Fix::Plain, 4),
+        (Fix::Plain, 7),
+        (Fix::Soften, 3),
+    ];
+    steps.into_iter().map(move |(fix, sharp)| {
+        let base = match fix {
+            Fix::Norm => local_norm(w, h, px, r),
+            Fix::Stretch => stretch(px),
+            Fix::Soften => unsharp(w, h, px, 1, -1.0),
+            Fix::Plain => px.to_vec(),
         };
         if sharp > 0 {
             unsharp(w, h, &base, sharp, 2.5)
