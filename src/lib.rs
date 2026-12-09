@@ -424,6 +424,44 @@ fn otsu(hist: &[u32; 256]) -> f64 {
     thr
 }
 
+/// Where a Stillcode's ring is in a frame, found without reading the cells,
+/// so a scanner can aim, zoom and focus on a code it cannot yet decode.
+#[derive(Debug, Clone, Copy)]
+pub struct Located {
+    pub cx: f64,
+    pub cy: f64,
+    /// radius of the ring's centre line, in pixels
+    pub r: f64,
+}
+
+/// Finds the ring of a Stillcode in a greyscale frame (row-major, w*h bytes),
+/// whether or not the code inside can be read. Cheap; frames up to ~1000 px.
+pub fn locate(w: usize, h: usize, gray: &[u8]) -> Option<Located> {
+    if w < 40 || h < 40 || gray.len() != w * h {
+        return None;
+    }
+    let img = Img { w, h, px: gray };
+    let mut hist = [0u32; 256];
+    for &p in gray {
+        hist[p as usize] += 1;
+    }
+    let thr = otsu(&hist);
+    for fg_dark in [true, false] {
+        let found = scan_rings(&img, thr, fg_dark, |cx, cy, t| {
+            ring_gap(&img, thr, fg_dark, cx, cy, t)?;
+            Some(Located {
+                cx,
+                cy,
+                r: (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt(),
+            })
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
 /// Reads a Stillcode out of a greyscale frame (row-major, w*h bytes).
 pub fn decode(w: usize, h: usize, gray: &[u8]) -> Option<Decoded> {
     if w < 40 || h < 40 || gray.len() != w * h {
@@ -519,6 +557,20 @@ fn unsharp(w: usize, h: usize, px: &[u8], radius: usize, amount: f64) -> Vec<u8>
 }
 
 fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
+    scan_rings(img, thr, fg_dark, |cx, cy, t| {
+        read_at(img, thr, fg_dark, cx, cy, t)
+    })
+}
+
+/// Finds ring-shaped blobs (circle first, then ellipse) and offers each to
+/// `visit` as (centre x, centre y, map from the unit circle to the ring);
+/// the first `Some` wins.
+fn scan_rings<T>(
+    img: &Img,
+    thr: f64,
+    fg_dark: bool,
+    mut visit: impl FnMut(f64, f64, [[f64; 2]; 2]) -> Option<T>,
+) -> Option<T> {
     let (w, h) = (img.w, img.h);
     let fg = |p: u8| {
         if fg_dark {
@@ -584,7 +636,7 @@ fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
                 .sum::<f64>()
                 / pts.len() as f64;
             if r >= 18.0 && r <= (w.max(h) as f64) && dev <= 0.075 * r {
-                if let Some(d) = read_at(img, thr, fg_dark, cx, cy, [[r, 0.0], [0.0, r]]) {
+                if let Some(d) = visit(cx, cy, [[r, 0.0], [0.0, r]]) {
                     return Some(d);
                 }
             }
@@ -592,7 +644,7 @@ fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
         // a tilted view: the ring is an ellipse. Undo the squeeze (an affine
         // map; enough for a hand-held phone) and read through it.
         if let Some((cx, cy, t)) = fit_ellipse(&pts) {
-            if let Some(d) = read_at(img, thr, fg_dark, cx, cy, t) {
+            if let Some(d) = visit(cx, cy, t) {
                 return Some(d);
             }
         }
@@ -793,6 +845,50 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
 
 /// Reads the cells with the symbol centred at (cx, cy); `t` maps the unit
 /// circle onto the ring's centre line (an ellipse when the view is tilted).
+/// Walks the ring's centre line and returns the angle (unit-circle space) of
+/// the opening, or None when what is there is not a Stillcode ring.
+fn ring_gap(img: &Img, thr: f64, fg_dark: bool, cx: f64, cy: f64, t: [[f64; 2]; 2]) -> Option<f64> {
+    let map = |a: f64| {
+        let (ux, uy) = (a.cos(), a.sin());
+        (
+            cx + t[0][0] * ux + t[0][1] * uy,
+            cy + t[1][0] * ux + t[1][1] * uy,
+        )
+    };
+    let is_fg = |lum: f64| if fg_dark { lum < thr } else { lum >= thr };
+    // the longest foreground run is the ring, so the opening is the middle of
+    // what is left (the waves that cross it are short runs and do not matter)
+    const STEPS: usize = 720;
+    let on: Vec<bool> = (0..STEPS)
+        .map(|i| {
+            let (x, y) = map(2.0 * PI * i as f64 / STEPS as f64);
+            is_fg(img.at(x, y))
+        })
+        .collect();
+    let (mut best_len, mut best_start) = (0usize, 0usize);
+    let mut i = 0;
+    while i < 2 * STEPS {
+        if on[i % STEPS] {
+            let st = i;
+            while i < 2 * STEPS && on[i % STEPS] && i - st < STEPS {
+                i += 1;
+            }
+            if i - st > best_len {
+                best_len = i - st;
+                best_start = st;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let ring_deg = best_len as f64 * 360.0 / STEPS as f64;
+    if !(250.0..=320.0).contains(&ring_deg) {
+        return None;
+    }
+    let mid = (best_start as f64 + best_len as f64 / 2.0) * 2.0 * PI / STEPS as f64;
+    Some(mid + PI)
+}
+
 fn read_at(
     img: &Img,
     thr: f64,
@@ -809,42 +905,7 @@ fn read_at(
             cy + t[1][0] * ux + t[1][1] * uy,
         )
     };
-    let is_fg = |lum: f64| if fg_dark { lum < thr } else { lum >= thr };
-    // walk the ring's centre line: the longest foreground run is the ring,
-    // so the opening is the middle of what is left (the waves that cross it
-    // are short runs and do not matter)
-    const STEPS: usize = 720;
-    let on: Vec<bool> = (0..STEPS)
-        .map(|i| {
-            let a = 2.0 * PI * i as f64 / STEPS as f64;
-            let (x, y) = map(1.0, a, 0.0, 0.0);
-            is_fg(img.at(x, y))
-        })
-        .collect();
-    // longest run of `true`, circularly
-    let (mut best_len, mut best_start) = (0usize, 0usize);
-    let mut i = 0;
-    while i < 2 * STEPS {
-        if on[i % STEPS] {
-            let s = i;
-            while i < 2 * STEPS && on[i % STEPS] && i - s < STEPS {
-                i += 1;
-            }
-            if i - s > best_len {
-                best_len = i - s;
-                best_start = s;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    let ring_deg = best_len as f64 * 360.0 / STEPS as f64;
-    if !(250.0..=320.0).contains(&ring_deg) {
-        return None;
-    }
-    // the opening is centred opposite the middle of the ring arc
-    let mid = (best_start as f64 + best_len as f64 / 2.0) * 2.0 * PI / STEPS as f64;
-    let gap_angle = mid + PI;
+    let gap_angle = ring_gap(img, thr, fg_dark, cx, cy, t)?;
     let tracks = layout();
     for mirrored in [false, true] {
         let dir = if mirrored { -1.0 } else { 1.0 };
