@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.2
+
+- Decoder reads tilted views: the ring is fitted as an ellipse and the cells are sampled through the matching affine map, so a code held at an angle to the camera (about 10% foreshortening and more) decodes. Previously only a face-on view did.
+
 ## 0.1.1
 
 - Kind 5: the pairing link packed (20 code bytes + host up to 16 bytes), because the full `host|code` text (51 bytes for a 32-character code) does not fit in 36.

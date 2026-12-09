@@ -521,25 +521,163 @@ fn try_polarity(img: &Img, thr: f64, fg_dark: bool) -> Option<Decoded> {
     // the biggest candidates first: the locator ring is the largest arc
     cands.sort_by_key(|c| std::cmp::Reverse(c.0));
     for (_, pts) in cands.into_iter().take(6) {
-        let Some((cx, cy, r)) = fit_circle(&pts) else {
-            continue;
-        };
-        if r < 18.0 || r > (w.max(h) as f64) {
-            continue;
+        if let Some((cx, cy, r)) = fit_circle(&pts) {
+            let dev: f64 = pts
+                .iter()
+                .map(|&(x, y)| {
+                    (((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() - r).abs()
+                })
+                .sum::<f64>()
+                / pts.len() as f64;
+            if r >= 18.0 && r <= (w.max(h) as f64) && dev <= 0.075 * r {
+                if let Some(d) = read_at(img, thr, fg_dark, cx, cy, [[r, 0.0], [0.0, r]]) {
+                    return Some(d);
+                }
+            }
         }
-        let dev: f64 = pts
-            .iter()
-            .map(|&(x, y)| (((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() - r).abs())
-            .sum::<f64>()
-            / pts.len() as f64;
-        if dev > 0.075 * r {
-            continue;
-        }
-        if let Some(d) = read_at(img, thr, fg_dark, cx, cy, r) {
-            return Some(d);
+        // a tilted view: the ring is an ellipse. Undo the squeeze (an affine
+        // map; enough for a hand-held phone) and read through it.
+        if let Some((cx, cy, t)) = fit_ellipse(&pts) {
+            if let Some(d) = read_at(img, thr, fg_dark, cx, cy, t) {
+                return Some(d);
+            }
         }
     }
     None
+}
+
+/// Fits the ring as an ellipse. Returns its centre and the 2x2 map from the
+/// unit circle to the ring's centre line (so a circle gives `r * identity`).
+fn fit_ellipse(pts: &[(u32, u32)]) -> Option<(f64, f64, [[f64; 2]; 2])> {
+    let step = (pts.len() / 4000).max(1);
+    let sel: Vec<(f64, f64)> = pts
+        .iter()
+        .step_by(step)
+        .map(|&(x, y)| (x as f64, y as f64))
+        .collect();
+    let n = sel.len() as f64;
+    let (mx, my) = (
+        sel.iter().map(|p| p.0).sum::<f64>() / n,
+        sel.iter().map(|p| p.1).sum::<f64>() / n,
+    );
+    let scale = (sel
+        .iter()
+        .map(|p| (p.0 - mx).powi(2) + (p.1 - my).powi(2))
+        .sum::<f64>()
+        / n)
+        .sqrt();
+    if scale < 8.0 {
+        return None;
+    }
+    // a x^2 + b xy + c y^2 + d x + e y = 1 on centred, scaled points
+    let mut m = [[0.0f64; 5]; 5];
+    let mut rhs = [0.0f64; 5];
+    for &(px, py) in &sel {
+        let (x, y) = ((px - mx) / scale, (py - my) / scale);
+        let f = [x * x, x * y, y * y, x, y];
+        for i in 0..5 {
+            rhs[i] += f[i];
+            for j in 0..5 {
+                m[i][j] += f[i] * f[j];
+            }
+        }
+    }
+    let sol = solve_n(&mut m, &mut rhs)?;
+    let (a, b, c, d, e) = (sol[0], sol[1], sol[2], sol[3], sol[4]);
+    let det = 4.0 * a * c - b * b;
+    if det <= 1e-9 {
+        return None;
+    }
+    // centre: [2a b; b 2c] x0 = -[d e]
+    let (x0, y0) = ((-2.0 * c * d + b * e) / det, (b * d - 2.0 * a * e) / det);
+    let mm = 1.0 + a * x0 * x0 + b * x0 * y0 + c * y0 * y0;
+    if mm <= 1e-9 {
+        return None;
+    }
+    // shape matrix of (p - x0)^T M (p - x0) = 1
+    let (p, q, r) = (a / mm, b / (2.0 * mm), c / mm);
+    let tr = (p + r) / 2.0;
+    let df = ((p - r) / 2.0).powi(2) + q * q;
+    let root = df.sqrt();
+    let (l1, l2) = (tr + root, tr - root);
+    if l2 <= 1e-9 {
+        return None;
+    }
+    let ratio = (l1 / l2).sqrt();
+    if ratio > 2.2 {
+        return None;
+    }
+    // eigenvectors of [p q; q r]
+    let th = 0.5 * (2.0 * q).atan2(p - r);
+    let (ct, st) = (th.cos(), th.sin());
+    let (k1, k2) = (1.0 / l1.sqrt(), 1.0 / l2.sqrt());
+    // T = V diag(k1, k2) V^T, symmetric, maps the unit circle onto the ellipse
+    let t = [
+        [k1 * ct * ct + k2 * st * st, (k1 - k2) * ct * st],
+        [(k1 - k2) * ct * st, k1 * st * st + k2 * ct * ct],
+    ];
+    let (cx, cy) = (mx + x0 * scale, my + y0 * scale);
+    let t = [
+        [t[0][0] * scale, t[0][1] * scale],
+        [t[1][0] * scale, t[1][1] * scale],
+    ];
+    // sanity: points should sit near the unit circle in the mapped space
+    let det_t = t[0][0] * t[1][1] - t[0][1] * t[1][0];
+    if det_t.abs() < 1e-6 {
+        return None;
+    }
+    let inv = [
+        [t[1][1] / det_t, -t[0][1] / det_t],
+        [-t[1][0] / det_t, t[0][0] / det_t],
+    ];
+    let dev: f64 = sel
+        .iter()
+        .map(|&(x, y)| {
+            let (dx, dy) = (x - cx, y - cy);
+            let (u, v) = (
+                inv[0][0] * dx + inv[0][1] * dy,
+                inv[1][0] * dx + inv[1][1] * dy,
+            );
+            ((u * u + v * v).sqrt() - 1.0).abs()
+        })
+        .sum::<f64>()
+        / n;
+    let rad = (det_t.abs()).sqrt();
+    if dev > 0.075 || rad < 18.0 || rad > w_max_guard() {
+        return None;
+    }
+    Some((cx, cy, t))
+}
+
+fn w_max_guard() -> f64 {
+    4000.0
+}
+
+fn solve_n<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) -> Option<[f64; N]> {
+    for i in 0..N {
+        let p = (i..N).max_by(|&x, &y| a[x][i].abs().partial_cmp(&a[y][i].abs()).unwrap())?;
+        if a[p][i].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(i, p);
+        b.swap(i, p);
+        for j in i + 1..N {
+            let f = a[j][i] / a[i][i];
+            for k in i..N {
+                a[j][k] -= f * a[i][k];
+            }
+            b[j] -= f * b[i];
+        }
+    }
+    let mut x = [0.0; N];
+    for i in (0..N).rev() {
+        let mut s = b[i];
+        for j in i + 1..N {
+            s -= a[i][j] * x[j];
+        }
+        x[i] = s / a[i][i];
+    }
+    Some(x)
 }
 
 /// Least-squares circle through a point set (Kasa fit).
@@ -599,8 +737,24 @@ fn solve3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     Some(x)
 }
 
-fn read_at(img: &Img, thr: f64, fg_dark: bool, cx: f64, cy: f64, ring_px: f64) -> Option<Decoded> {
-    let big_r = ring_px / RING_R;
+/// Reads the cells with the symbol centred at (cx, cy); `t` maps the unit
+/// circle onto the ring's centre line (an ellipse when the view is tilted).
+fn read_at(
+    img: &Img,
+    thr: f64,
+    fg_dark: bool,
+    cx: f64,
+    cy: f64,
+    t: [[f64; 2]; 2],
+) -> Option<Decoded> {
+    // a point at radius `rho` (1 = the ring) and angle `a`, offset by (ox, oy) in the same units
+    let map = |rho: f64, a: f64, ox: f64, oy: f64| {
+        let (ux, uy) = (rho * a.cos() + ox, rho * a.sin() + oy);
+        (
+            cx + t[0][0] * ux + t[0][1] * uy,
+            cy + t[1][0] * ux + t[1][1] * uy,
+        )
+    };
     let is_fg = |lum: f64| if fg_dark { lum < thr } else { lum >= thr };
     // walk the ring's centre line: the longest foreground run is the ring,
     // so the opening is the middle of what is left (the waves that cross it
@@ -609,7 +763,8 @@ fn read_at(img: &Img, thr: f64, fg_dark: bool, cx: f64, cy: f64, ring_px: f64) -
     let on: Vec<bool> = (0..STEPS)
         .map(|i| {
             let a = 2.0 * PI * i as f64 / STEPS as f64;
-            is_fg(img.at(cx + ring_px * a.cos(), cy + ring_px * a.sin()))
+            let (x, y) = map(1.0, a, 0.0, 0.0);
+            is_fg(img.at(x, y))
         })
         .collect();
     // longest run of `true`, circularly
@@ -643,12 +798,13 @@ fn read_at(img: &Img, thr: f64, fg_dark: bool, cx: f64, cy: f64, ring_px: f64) -
         for t in &tracks {
             for &ang in &t.angles {
                 let a = gap_angle + dir * ang.to_radians();
-                let (px, py) = (cx + t.r * big_r * a.cos(), cy + t.r * big_r * a.sin());
-                let d = SAMPLE_R * big_r;
+                let rho = t.r / RING_R;
+                let d = SAMPLE_R / RING_R;
                 let mut s = 0.0;
                 let pts = [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
                 for (ox, oy) in pts {
-                    let lum = img.at(px + ox, py + oy);
+                    let (sx, sy) = map(rho, a, ox, oy);
+                    let lum = img.at(sx, sy);
                     s += if fg_dark { 255.0 - lum } else { lum };
                 }
                 score.push(s / 5.0);
