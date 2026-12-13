@@ -1,13 +1,24 @@
 [package]
 name = "stillcode"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.70"
 license = "Apache-2.0"
-description = "Stillcode: a scannable circular code in the shape of the Stillpost mark. Encoder, Reed-Solomon, and a camera-frame decoder; zero dependencies."
+description = "Stillcode: a scannable circular code in the shape of the Stillpost mark. Two layouts (36 and 82 payload bytes), Reed-Solomon, and a camera-frame decoder; zero dependencies."
 repository = "https://github.com/stillpost/stillcode"
 readme = "README.md"
 keywords = ["barcode", "scanner", "reed-solomon", "stillpost", "qr"]
 categories = ["encoding", "multimedia::images"]
 
 [dependencies]
+
+[features]
+default = ["v1", "v2"]
+# Layout v1: ten tracks, 36 payload bytes.
+v1 = []
+# Layout v2: sixteen tracks, 82 payload bytes.
+v2 = []
+
+[[example]]
+name = "vectors"
+required-features = ["v1", "v2"]

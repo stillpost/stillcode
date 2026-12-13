@@ -1,6 +1,6 @@
 //! Stillcode: a scannable circular code in the shape of the Stillpost mark.
 //!
-//! A ring that opens to the right, a dot at its centre, ten tracks of dots
+//! A ring that opens to the right, a dot at its centre, tracks of dots
 //! between, and three lines leaving through the gap. It carries short texts
 //! (an address, a pairing link, a safety code) the way a QR code does, but is
 //! its own symbology: not readable by a phone's stock QR reader, readable by
@@ -11,8 +11,9 @@
 //! a greyscale frame.
 //!
 //! ```
-//! let rows = stillcode::encode(stillcode::KIND_ADDRESS, b"kwee26@stillpost.dev").unwrap();
-//! assert_eq!(rows.len(), stillcode::TRACKS);
+//! let v = stillcode::Version::fitting(20).unwrap(); // v1 when compiled in
+//! let rows = stillcode::encode_for(v, stillcode::KIND_ADDRESS, b"kwee26@stillpost.dev").unwrap();
+//! assert_eq!(rows.len(), v.tracks());
 //! ```
 //!
 //! Geometry (units of the symbol radius R, the centre at the origin, angles
@@ -33,9 +34,17 @@
 //! stream and laid out in cell order, so a smudge hits few bytes.
 //!
 //! Decoding needs only a greyscale frame, no calibration, and tolerates
-//! rotation, scale, uneven light, inverted polarity and a mirrored image. It
-//! assumes a roughly frontal view; strong perspective tilt is not corrected
-//! in v1.
+//! rotation, scale, uneven light, inverted polarity and a mirrored image.
+//!
+//! **Versions.** The above is layout v1. Layout v2 keeps the ring, the
+//! centre dot and the opening, and packs sixteen tracks at a pitch of 0.040
+//! (997 cells): 124 codeword bytes = 84 data + 40 parity (corrects 20 wrong
+//! bytes), up to 82 payload bytes. Each version masks with its own stream, so
+//! a code of one version never decodes as the other. The Cargo features `v1`
+//! and `v2` (both on by default) select which versions are compiled in; a
+//! reader built without a version does not read it. The root-level
+//! [`encode`], [`layout`] and constants are v1; [`encode_for`] and
+//! [`layout_for`] take a [`Version`].
 
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
@@ -48,15 +57,118 @@ pub const RING_W: f64 = 0.095;
 pub const DOT_R: f64 = 0.10;
 pub const CELL_ON_R: f64 = 0.027;
 pub const CELL_OFF_R: f64 = 0.010;
+#[cfg(feature = "v1")]
 const TRACK_R0: f64 = 0.22;
+#[cfg(feature = "v1")]
 const TRACK_STEP: f64 = 0.062;
+#[cfg(feature = "v1")]
 const ARC_PITCH: f64 = 0.062;
+#[cfg(feature = "v1")]
 const SAMPLE_R: f64 = 0.02;
 
 pub const ECC: usize = 14;
 pub const CODEWORD: usize = 52;
 pub const DATA_BYTES: usize = CODEWORD - ECC; // 38
 pub const MAX_PAYLOAD: usize = DATA_BYTES - 2; // 36
+
+#[cfg(not(any(feature = "v1", feature = "v2")))]
+compile_error!("stillcode: enable at least one of the features `v1` and `v2`");
+
+/// A Stillcode layout version. A variant exists only when its feature is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Version {
+    /// Ten tracks, 416 cells, up to 36 payload bytes.
+    #[cfg(feature = "v1")]
+    V1,
+    /// Sixteen tracks, 997 cells, up to 82 payload bytes.
+    #[cfg(feature = "v2")]
+    V2,
+}
+
+/// The numbers that differ between versions (units of R).
+struct Spec {
+    tracks: usize,
+    r0: f64,
+    step: f64,
+    pitch: f64,
+    cell_on_r: f64,
+    cell_off_r: f64,
+    sample_r: f64,
+    ecc: usize,
+    codeword: usize,
+    seed: u32,
+}
+
+#[cfg(feature = "v1")]
+const SPEC_V1: Spec = Spec {
+    tracks: TRACKS,
+    r0: TRACK_R0,
+    step: TRACK_STEP,
+    pitch: ARC_PITCH,
+    cell_on_r: CELL_ON_R,
+    cell_off_r: CELL_OFF_R,
+    sample_r: SAMPLE_R,
+    ecc: ECC,
+    codeword: CODEWORD,
+    seed: 0x5EA1_C0DE,
+};
+
+#[cfg(feature = "v2")]
+const SPEC_V2: Spec = Spec {
+    tracks: 16,
+    r0: 0.18,
+    step: 0.040,
+    pitch: 0.040,
+    cell_on_r: 0.0175,
+    cell_off_r: 0.0065,
+    sample_r: 0.013,
+    ecc: 40,
+    codeword: 124,
+    seed: 0x2C0D_E5EA,
+};
+
+/// Every version compiled in, in the order a reader tries them.
+pub const VERSIONS: &[Version] = &[
+    #[cfg(feature = "v1")]
+    Version::V1,
+    #[cfg(feature = "v2")]
+    Version::V2,
+];
+
+impl Version {
+    fn spec(self) -> &'static Spec {
+        match self {
+            #[cfg(feature = "v1")]
+            Version::V1 => &SPEC_V1,
+            #[cfg(feature = "v2")]
+            Version::V2 => &SPEC_V2,
+        }
+    }
+    /// Number of data tracks.
+    pub fn tracks(self) -> usize {
+        self.spec().tracks
+    }
+    /// Codeword length in bytes, data and parity.
+    pub fn codeword(self) -> usize {
+        self.spec().codeword
+    }
+    /// Reed-Solomon parity bytes (corrects half as many wrong bytes).
+    pub fn ecc(self) -> usize {
+        self.spec().ecc
+    }
+    /// The most payload bytes a code of this version holds.
+    pub fn max_payload(self) -> usize {
+        self.spec().codeword - self.spec().ecc - 2
+    }
+    /// Dot radii for a 1 cell and a 0 cell, in units of R.
+    pub fn cell_radii(self) -> (f64, f64) {
+        (self.spec().cell_on_r, self.spec().cell_off_r)
+    }
+    /// The smallest compiled-in version that holds `len` payload bytes.
+    pub fn fitting(len: usize) -> Option<Version> {
+        VERSIONS.iter().copied().find(|v| len <= v.max_payload())
+    }
+}
 /// Cells follow bit order. A smudge is local, so keeping neighbours together
 /// confines it to few codeword bytes, which is what Reed-Solomon corrects.
 const STRIDE: usize = 1;
@@ -67,6 +179,8 @@ pub const KIND_PAIR: u8 = 2; // UTF-8 pairing link
 pub const KIND_FINGERPRINT: u8 = 3; // up to 36 raw bytes (identity chips)
 pub const KIND_VERIFY: u8 = 4; // 60 decimal digits packed into 25 bytes
 pub const KIND_PAIR_PACKED: u8 = 5; // pairing: 20 code bytes, then the host (up to 16 bytes)
+pub const KIND_PAMP_PAIR: u8 = 6; // PAMP pairing: 32 commitment, 32 PSK, host (1..16 bytes); v2
+pub const KIND_PAMP_ADDRESS: u8 = 7; // PAMP address hint: UTF-8 "handle@host"
 
 /// One concentric track: its radius and the angle (degrees, clockwise from
 /// +x) of each cell centre.
@@ -75,12 +189,23 @@ pub struct Track {
     pub angles: Vec<f64>,
 }
 
+/// The v1 layout.
+#[cfg(feature = "v1")]
 pub fn layout() -> Vec<Track> {
+    layout_for(Version::V1)
+}
+
+/// The layout of `v`: one [`Track`] per data track, innermost first.
+pub fn layout_for(v: Version) -> Vec<Track> {
+    layout_of(v.spec())
+}
+
+fn layout_of(sp: &Spec) -> Vec<Track> {
     let span = 360.0 - 2.0 * GAP_HALF_DEG;
-    (0..TRACKS)
+    (0..sp.tracks)
         .map(|k| {
-            let r = TRACK_R0 + TRACK_STEP * k as f64;
-            let n = ((span.to_radians() * r) / ARC_PITCH).floor() as usize;
+            let r = sp.r0 + sp.step * k as f64;
+            let n = ((span.to_radians() * r) / sp.pitch).floor() as usize;
             let angles = (0..n)
                 .map(|i| GAP_HALF_DEG + (i as f64 + 0.5) * span / n as f64)
                 .collect();
@@ -89,8 +214,8 @@ pub fn layout() -> Vec<Track> {
         .collect()
 }
 
-fn total_cells() -> usize {
-    layout().iter().map(|t| t.angles.len()).sum()
+fn total_cells(sp: &Spec) -> usize {
+    layout_of(sp).iter().map(|t| t.angles.len()).sum()
 }
 
 // ---- GF(256), polynomial 0x11d ----------------------------------------
@@ -139,11 +264,11 @@ impl Gf {
 }
 
 /// Systematic RS encode: data followed by `ECC` parity bytes.
-fn rs_encode(data: &[u8]) -> Vec<u8> {
+fn rs_encode(data: &[u8], ecc: usize) -> Vec<u8> {
     let g = gf();
     // generator polynomial, highest degree first
     let mut genpoly = vec![1u8];
-    for i in 0..ECC {
+    for i in 0..ecc {
         let root = g.pow_alpha(i);
         let mut next = vec![0u8; genpoly.len() + 1];
         for (j, &c) in genpoly.iter().enumerate() {
@@ -153,7 +278,7 @@ fn rs_encode(data: &[u8]) -> Vec<u8> {
         genpoly = next;
     }
     let mut out = data.to_vec();
-    out.extend(std::iter::repeat(0).take(ECC));
+    out.extend(std::iter::repeat(0).take(ecc));
     for i in 0..data.len() {
         let coef = out[i];
         if coef != 0 {
@@ -166,12 +291,12 @@ fn rs_encode(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Corrects up to ECC/2 wrong bytes in place. Returns false when it cannot.
-fn rs_decode(cw: &mut [u8]) -> bool {
+/// Corrects up to ecc/2 wrong bytes in place. Returns false when it cannot.
+fn rs_decode(cw: &mut [u8], ecc: usize) -> bool {
     let g = gf();
     let n = cw.len();
     // c[idx] has degree n-1-idx
-    let syn: Vec<u8> = (0..ECC)
+    let syn: Vec<u8> = (0..ecc)
         .map(|j| {
             let mut s = 0u8;
             for (idx, &c) in cw.iter().enumerate() {
@@ -190,7 +315,7 @@ fn rs_decode(cw: &mut [u8]) -> bool {
     let mut l = 0usize;
     let mut m = 1usize;
     let mut bb = 1u8;
-    for nn in 0..ECC {
+    for nn in 0..ecc {
         let mut d = syn[nn];
         for i in 1..=l {
             if i < c.len() {
@@ -222,7 +347,7 @@ fn rs_decode(cw: &mut [u8]) -> bool {
         c.pop();
     }
     let errs = c.len() - 1;
-    if errs == 0 || errs * 2 > ECC {
+    if errs == 0 || errs * 2 > ecc {
         return false;
     }
     // Chien: error at degree k when Lambda(alpha^-k) == 0
@@ -242,11 +367,11 @@ fn rs_decode(cw: &mut [u8]) -> bool {
     if locs.len() != errs {
         return false;
     }
-    // Omega(x) = S(x) * Lambda(x) mod x^ECC
-    let mut omega = vec![0u8; ECC];
+    // Omega(x) = S(x) * Lambda(x) mod x^ecc
+    let mut omega = vec![0u8; ecc];
     for (i, &si) in syn.iter().enumerate() {
         for (j, &cj) in c.iter().enumerate() {
-            if i + j < ECC {
+            if i + j < ecc {
                 omega[i + j] ^= g.mul(si, cj);
             }
         }
@@ -275,7 +400,7 @@ fn rs_decode(cw: &mut [u8]) -> bool {
     }
     // verify
     let mut again = true;
-    for j in 0..ECC {
+    for j in 0..ecc {
         let mut s = 0u8;
         for (idx, &cv) in cw.iter().enumerate() {
             s ^= g.mul(cv, g.pow_alpha(j * (n - 1 - idx)));
@@ -289,8 +414,8 @@ fn rs_decode(cw: &mut [u8]) -> bool {
 
 // ---- bits <-> cells -----------------------------------------------------
 
-fn mask_stream(n: usize) -> Vec<u8> {
-    let mut x: u32 = 0x5EA1_C0DE;
+fn mask_stream(n: usize, seed: u32) -> Vec<u8> {
+    let mut x: u32 = seed;
     (0..n)
         .map(|_| {
             x ^= x << 13;
@@ -301,33 +426,41 @@ fn mask_stream(n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Encodes `payload` into cell bits, one `Vec<bool>` per track (cell order as
-/// in [`layout`]). Errors when the payload is too long.
+/// Encodes `payload` into v1 cell bits, one `Vec<bool>` per track (cell
+/// order as in [`layout`]). Errors when the payload is too long.
+#[cfg(feature = "v1")]
 pub fn encode(kind: u8, payload: &[u8]) -> Result<Vec<Vec<bool>>, String> {
-    if payload.len() > MAX_PAYLOAD {
+    encode_for(Version::V1, kind, payload)
+}
+
+/// Encodes `payload` into cell bits of version `v`, one `Vec<bool>` per
+/// track (cell order as in [`layout_for`]). Errors when it is too long.
+pub fn encode_for(v: Version, kind: u8, payload: &[u8]) -> Result<Vec<Vec<bool>>, String> {
+    let sp = v.spec();
+    let max = v.max_payload();
+    if payload.len() > max {
         return Err(format!(
-            "stillcode: payload is {} bytes, the most a Stillcode holds is {MAX_PAYLOAD}",
+            "stillcode: payload is {} bytes, the most a {v:?} Stillcode holds is {max}",
             payload.len()
         ));
     }
-    let mut data = vec![0u8; DATA_BYTES];
+    let mut data = vec![0u8; sp.codeword - sp.ecc];
     data[0] = kind;
     data[1] = payload.len() as u8;
     data[2..2 + payload.len()].copy_from_slice(payload);
-    let mut cw = rs_encode(&data);
-    let mask = mask_stream(CODEWORD);
-    for (b, m) in cw.iter_mut().zip(mask) {
+    let mut cw = rs_encode(&data, sp.ecc);
+    for (b, m) in cw.iter_mut().zip(mask_stream(sp.codeword, sp.seed)) {
         *b ^= m;
     }
-    let total = total_cells();
+    let total = total_cells(sp);
     let mut cells = vec![false; total];
-    for i in 0..CODEWORD * 8 {
+    for i in 0..sp.codeword * 8 {
         let bit = (cw[i / 8] >> (7 - i % 8)) & 1 == 1;
         cells[(i * STRIDE) % total] = bit;
     }
     let mut out = Vec::new();
     let mut at = 0;
-    for t in layout() {
+    for t in layout_of(sp) {
         out.push(cells[at..at + t.angles.len()].to_vec());
         at += t.angles.len();
     }
@@ -335,33 +468,40 @@ pub fn encode(kind: u8, payload: &[u8]) -> Result<Vec<Vec<bool>>, String> {
 }
 
 /// Reads the payload out of sampled cells (one `Vec<bool>` per track, as
-/// [`encode`] returns them). For a renderer or reader that does its own
-/// sampling and only wants the error correction and framing.
+/// [`encode_for`] returns them). The version follows from the cell count.
+/// For a renderer or reader that does its own sampling and only wants the
+/// error correction and framing.
 pub fn decode_cells(rows: &[Vec<bool>]) -> Option<Decoded> {
     let flat: Vec<bool> = rows.iter().flatten().copied().collect();
-    cells_to_payload(&flat).map(|(kind, payload)| Decoded { kind, payload })
+    VERSIONS.iter().find_map(|&v| {
+        cells_to_payload(&flat, v).map(|(kind, payload)| Decoded {
+            kind,
+            payload,
+            version: v,
+        })
+    })
 }
 
-fn cells_to_payload(cells: &[bool]) -> Option<(u8, Vec<u8>)> {
-    let total = total_cells();
-    if cells.len() != total || total < CODEWORD * 8 {
+fn cells_to_payload(cells: &[bool], v: Version) -> Option<(u8, Vec<u8>)> {
+    let sp = v.spec();
+    let total = total_cells(sp);
+    if cells.len() != total || total < sp.codeword * 8 {
         return None;
     }
-    let mut cw = vec![0u8; CODEWORD];
-    for i in 0..CODEWORD * 8 {
+    let mut cw = vec![0u8; sp.codeword];
+    for i in 0..sp.codeword * 8 {
         if cells[(i * STRIDE) % total] {
             cw[i / 8] |= 1 << (7 - i % 8);
         }
     }
-    let mask = mask_stream(CODEWORD);
-    for (b, m) in cw.iter_mut().zip(mask) {
+    for (b, m) in cw.iter_mut().zip(mask_stream(sp.codeword, sp.seed)) {
         *b ^= m;
     }
-    if !rs_decode(&mut cw) {
+    if !rs_decode(&mut cw, sp.ecc) {
         return None;
     }
     let len = cw[1] as usize;
-    if len > MAX_PAYLOAD {
+    if len > v.max_payload() {
         return None;
     }
     Some((cw[0], cw[2..2 + len].to_vec()))
@@ -372,6 +512,8 @@ fn cells_to_payload(cells: &[bool]) -> Option<(u8, Vec<u8>)> {
 pub struct Decoded {
     pub kind: u8,
     pub payload: Vec<u8>,
+    /// The layout version the code was read as.
+    pub version: Version,
 }
 
 struct Img<'a> {
@@ -1011,6 +1153,7 @@ fn sample_scores(
     gap: f64,
     dir: f64,
     tracks: &[Track],
+    sample_r: f64,
     g: [f64; 3],
 ) -> Vec<f64> {
     let map = |rho: f64, a: f64, ox: f64, oy: f64| {
@@ -1025,9 +1168,9 @@ fn sample_scores(
             cy + (t[1][0] * ux + t[1][1] * uy) / w,
         )
     };
-    let d = SAMPLE_R / RING_R;
+    let d = sample_r / RING_R;
     let pts = [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)];
-    let mut score = Vec::with_capacity(total_cells());
+    let mut score = Vec::with_capacity(tracks.iter().map(|t| t.angles.len()).sum());
     for tr in tracks {
         for &ang in &tr.angles {
             let a = gap + dir * ang.to_radians();
@@ -1076,6 +1219,7 @@ fn refine(
     gap: f64,
     dir: f64,
     tracks: &[Track],
+    v: Version,
 ) -> Option<(u8, Vec<u8>)> {
     let r = (t[0][0] * t[1][1] - t[0][1] * t[1][0]).abs().sqrt();
     // dx, dy (in ring radii), rotation (rad), a 2x2 tweak of the map, the two
@@ -1101,6 +1245,7 @@ fn refine(
             gap + p[2],
             dir,
             tracks,
+            v.spec().sample_r,
             [p[7], p[8], p[9]],
         )
     };
@@ -1126,7 +1271,7 @@ fn refine(
         let mut score = eval(&p);
         let mut best = clarity(&score);
         let (_, cells) = split_cells(&score);
-        if let Some(hit) = cells_to_payload(&cells) {
+        if let Some(hit) = cells_to_payload(&cells, v) {
             return Some(hit);
         }
         let mut steps = [0.04f64; 10];
@@ -1143,7 +1288,7 @@ fn refine(
                         p = q;
                         score = sc;
                         let (_, cells) = split_cells(&score);
-                        if let Some(hit) = cells_to_payload(&cells) {
+                        if let Some(hit) = cells_to_payload(&cells, v) {
                             return Some(hit);
                         }
                         break;
@@ -1172,82 +1317,108 @@ fn read_at_conf(
     let Some(gap_angle) = ring_gap(img, thr, fg_dark, cx, cy, t) else {
         return (None, 0.0);
     };
-    let tracks = layout();
     let mut conf = 0.0f64;
-    for mirrored in [false, true] {
-        let dir = if mirrored { -1.0 } else { 1.0 };
-        let score = sample_scores(
-            img,
-            fg_dark,
-            cx,
-            cy,
-            t,
-            gap_angle,
-            dir,
-            &tracks,
-            [0.0, 0.0, 0.0],
-        );
-        let (split, _) = split_cells(&score);
-        let mut cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
-        if let Some((kind, payload)) = cells_to_payload(&cells) {
-            return (Some(Decoded { kind, payload }), 1.0);
-        }
-        // Soft retry: the cells whose brightness sits closest to the split
-        // are the likeliest misreads. Flip the weakest one, then pairs, and
-        // let the error-correcting code (which accepts only a valid
-        // codeword) judge.
-        let mut weak: Vec<usize> = (0..score.len()).collect();
-        weak.sort_by(|&a, &b| {
-            (score[a] - split)
-                .abs()
-                .partial_cmp(&(score[b] - split).abs())
-                .unwrap()
-        });
-        let mut hit = None;
-        'soft: for (n, &i) in weak.iter().take(20).enumerate() {
-            cells[i] = !cells[i];
-            if let Some(r) = cells_to_payload(&cells) {
-                hit = Some(r);
-                break 'soft;
+    for &v in VERSIONS {
+        let tracks = layout_for(v);
+        for mirrored in [false, true] {
+            let dir = if mirrored { -1.0 } else { 1.0 };
+            let score = sample_scores(
+                img,
+                fg_dark,
+                cx,
+                cy,
+                t,
+                gap_angle,
+                dir,
+                &tracks,
+                v.spec().sample_r,
+                [0.0, 0.0, 0.0],
+            );
+            let (split, _) = split_cells(&score);
+            let mut cells: Vec<bool> = score.iter().map(|&s| s >= split).collect();
+            if let Some((kind, payload)) = cells_to_payload(&cells, v) {
+                return (
+                    Some(Decoded {
+                        kind,
+                        payload,
+                        version: v,
+                    }),
+                    1.0,
+                );
             }
-            for &j in weak.iter().take(n.min(10)) {
-                cells[j] = !cells[j];
-                if let Some(r) = cells_to_payload(&cells) {
+            // Soft retry: the cells whose brightness sits closest to the split
+            // are the likeliest misreads. Flip the weakest one, then pairs, and
+            // let the error-correcting code (which accepts only a valid
+            // codeword) judge.
+            let mut weak: Vec<usize> = (0..score.len()).collect();
+            weak.sort_by(|&a, &b| {
+                (score[a] - split)
+                    .abs()
+                    .partial_cmp(&(score[b] - split).abs())
+                    .unwrap()
+            });
+            let mut hit = None;
+            'soft: for (n, &i) in weak.iter().take(20).enumerate() {
+                cells[i] = !cells[i];
+                if let Some(r) = cells_to_payload(&cells, v) {
                     hit = Some(r);
                     break 'soft;
                 }
-                cells[j] = !cells[j];
+                for &j in weak.iter().take(n.min(10)) {
+                    cells[j] = !cells[j];
+                    if let Some(r) = cells_to_payload(&cells, v) {
+                        hit = Some(r);
+                        break 'soft;
+                    }
+                    cells[j] = !cells[j];
+                }
+                cells[i] = !cells[i];
             }
-            cells[i] = !cells[i];
-        }
-        if let Some((kind, payload)) = hit {
-            return (Some(Decoded { kind, payload }), 1.0);
-        }
-        // crisp but not reading: the grid may sit slightly off the cells
-        if let Some((kind, payload)) = refine(img, fg_dark, cx, cy, t, gap_angle, dir, &tracks) {
-            return (Some(Decoded { kind, payload }), 1.0);
-        }
-        let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);
-        for (&s, &c) in score.iter().zip(&cells) {
-            if c {
-                on += s;
-                n_on += 1.0;
-            } else {
-                off += s;
-                n_off += 1.0;
+            if let Some((kind, payload)) = hit {
+                return (
+                    Some(Decoded {
+                        kind,
+                        payload,
+                        version: v,
+                    }),
+                    1.0,
+                );
             }
-        }
-        if n_on > 0.0 && n_off > 0.0 {
-            let sep = on / n_on - off / n_off;
-            let clear = score
-                .iter()
-                .filter(|&&s| (s - split).abs() > 0.3 * sep)
-                .count() as f64
-                / score.len() as f64;
-            // a code with real contrast and mostly decisive cells; the floor
-            // keeps noise on a plain ring from looking like progress
-            let c = ((clear - 0.5) / 0.4).clamp(0.0, 0.95) * (sep / 40.0).clamp(0.0, 1.0);
-            conf = conf.max(c);
+            // crisp but not reading: the grid may sit slightly off the cells
+            if let Some((kind, payload)) =
+                refine(img, fg_dark, cx, cy, t, gap_angle, dir, &tracks, v)
+            {
+                return (
+                    Some(Decoded {
+                        kind,
+                        payload,
+                        version: v,
+                    }),
+                    1.0,
+                );
+            }
+            let (mut on, mut off, mut n_on, mut n_off) = (0.0, 0.0, 0.0, 0.0);
+            for (&s, &c) in score.iter().zip(&cells) {
+                if c {
+                    on += s;
+                    n_on += 1.0;
+                } else {
+                    off += s;
+                    n_off += 1.0;
+                }
+            }
+            if n_on > 0.0 && n_off > 0.0 {
+                let sep = on / n_on - off / n_off;
+                let clear = score
+                    .iter()
+                    .filter(|&&s| (s - split).abs() > 0.3 * sep)
+                    .count() as f64
+                    / score.len() as f64;
+                // a code with real contrast and mostly decisive cells; the floor
+                // keeps noise on a plain ring from looking like progress
+                let c = ((clear - 0.5) / 0.4).clamp(0.0, 0.95) * (sep / 40.0).clamp(0.0, 1.0);
+                conf = conf.max(c);
+            }
         }
     }
     (None, conf)
@@ -1263,6 +1434,7 @@ mod tests {
     /// the transform a camera would apply. `rot` degrees, scale in pixels per
     /// R, optional mirror/invert and a little noise.
     fn render(
+        v: Version,
         payload: &[u8],
         size: usize,
         rot_deg: f64,
@@ -1272,8 +1444,35 @@ mod tests {
         noise: f64,
         seed: u32,
     ) -> Vec<u8> {
-        let cells = encode(KIND_ADDRESS, payload).unwrap();
-        let tracks = layout();
+        render_kind(
+            v,
+            KIND_ADDRESS,
+            payload,
+            size,
+            rot_deg,
+            scale,
+            mirror,
+            invert,
+            noise,
+            seed,
+        )
+    }
+
+    fn render_kind(
+        v: Version,
+        kind: u8,
+        payload: &[u8],
+        size: usize,
+        rot_deg: f64,
+        scale: f64,
+        mirror: bool,
+        invert: bool,
+        noise: f64,
+        seed: u32,
+    ) -> Vec<u8> {
+        let cells = encode_for(v, kind, payload).unwrap();
+        let tracks = layout_for(v);
+        let (on_r, off_r) = v.cell_radii();
         let ss = 2usize;
         let big = size * ss;
         let mut acc = vec![255.0f32; big * big];
@@ -1327,7 +1526,7 @@ mod tests {
                 dot(
                     t.r * rad.cos(),
                     t.r * rad.sin(),
-                    if on { CELL_ON_R } else { CELL_OFF_R },
+                    if on { on_r } else { off_r },
                     &mut acc,
                 );
             }
@@ -1369,60 +1568,124 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "v1")]
     #[test]
     fn capacity_is_what_the_docs_say() {
         let t = layout();
         assert_eq!(t.len(), TRACKS);
-        assert!(total_cells() >= CODEWORD * 8, "cells: {}", total_cells());
+        assert_eq!(total_cells(&SPEC_V1), 416);
         assert_eq!(DATA_BYTES, 38);
         assert_eq!(MAX_PAYLOAD, 36);
+        assert_eq!(Version::V1.max_payload(), MAX_PAYLOAD);
+    }
+
+    #[cfg(feature = "v2")]
+    #[test]
+    fn v2_capacity_is_what_the_docs_say() {
+        let v = Version::V2;
+        assert_eq!(layout_for(v).len(), 16);
+        assert_eq!(total_cells(&SPEC_V2), 997);
+        assert!(total_cells(&SPEC_V2) >= v.codeword() * 8);
+        assert_eq!((v.codeword(), v.ecc(), v.max_payload()), (124, 40, 82));
+        // the innermost v2 track clears the centre dot, the outermost the ring
+        let t = layout_for(v);
+        assert!(t[0].r - SPEC_V2.cell_on_r > DOT_R);
+        assert!(t[15].r + SPEC_V2.cell_on_r < RING_R - RING_W / 2.0);
     }
 
     #[test]
-    fn reed_solomon_corrects_seven_bad_bytes_and_refuses_more() {
-        let data: Vec<u8> = (0..DATA_BYTES as u32).map(|i| (i * 7 + 3) as u8).collect();
-        let cw = rs_encode(&data);
-        for pattern in 0..40u32 {
-            let mut bad = cw.clone();
-            let n = 1 + (pattern as usize % 7);
-            for e in 0..n {
-                let idx = (pattern as usize * 13 + e * 17 + 5) % CODEWORD;
-                bad[idx] ^= 1 + (pattern as u8 * 3 + e as u8) % 250;
+    fn reed_solomon_corrects_half_the_parity_and_refuses_more() {
+        for &v in VERSIONS {
+            let (n, ecc) = (v.codeword(), v.ecc());
+            let data: Vec<u8> = (0..(n - ecc) as u32).map(|i| (i * 7 + 3) as u8).collect();
+            let cw = rs_encode(&data, ecc);
+            for pattern in 0..40u32 {
+                let mut bad = cw.clone();
+                let errs = 1 + (pattern as usize % (ecc / 2));
+                let mut hit = std::collections::BTreeSet::new();
+                for e in 0..errs {
+                    let mut idx = (pattern as usize * 13 + e * 17 + 5) % n;
+                    while !hit.insert(idx) {
+                        idx = (idx + 1) % n;
+                    }
+                    bad[idx] ^= 1 + (pattern as u8 * 3 + e as u8) % 250;
+                }
+                assert!(
+                    rs_decode(&mut bad, ecc),
+                    "{v:?} pattern {pattern} with {errs} errors"
+                );
+                assert_eq!(bad, cw, "{v:?} pattern {pattern}");
             }
-            assert!(rs_decode(&mut bad), "pattern {pattern} with {n} errors");
-            assert_eq!(bad, cw, "pattern {pattern}");
+            // beyond t it may fail or miscorrect; it must not panic
+            let mut worse = cw.clone();
+            for e in 0..ecc / 2 + 3 {
+                worse[(e * 5) % n] ^= 0x55;
+            }
+            let _ = rs_decode(&mut worse, ecc);
         }
-        let mut worse = cw.clone();
-        for e in 0..10 {
-            worse[e * 5] ^= 0x55;
-        }
-        let ok = rs_decode(&mut worse);
-        assert!(!ok || worse != cw || true); // beyond t it may fail or miscorrect; it must not panic
     }
 
     #[test]
     fn the_cells_round_trip_without_a_camera() {
         let msg = b"kwee26@stillpost.dev";
-        let cells = encode(KIND_ADDRESS, msg).unwrap();
-        let flat: Vec<bool> = cells.into_iter().flatten().collect();
-        let (kind, got) = cells_to_payload(&flat).unwrap();
-        assert_eq!((kind, got.as_slice()), (KIND_ADDRESS, &msg[..]));
+        for &v in VERSIONS {
+            let rows = encode_for(v, KIND_ADDRESS, msg).unwrap();
+            let got = decode_cells(&rows).unwrap();
+            assert_eq!(got.version, v);
+            assert_eq!((got.kind, got.payload.as_slice()), (KIND_ADDRESS, &msg[..]));
+        }
     }
 
     #[test]
     fn too_long_a_payload_is_refused() {
-        assert!(encode(KIND_ADDRESS, &[b'a'; MAX_PAYLOAD + 1]).is_err());
-        assert!(encode(KIND_ADDRESS, &[b'a'; MAX_PAYLOAD]).is_ok());
+        for &v in VERSIONS {
+            let m = v.max_payload();
+            assert!(encode_for(v, KIND_ADDRESS, &vec![b'a'; m + 1]).is_err());
+            assert!(encode_for(v, KIND_ADDRESS, &vec![b'a'; m]).is_ok());
+        }
+    }
+
+    #[cfg(all(feature = "v1", feature = "v2"))]
+    #[test]
+    fn fitting_picks_the_smallest_version() {
+        assert_eq!(Version::fitting(36), Some(Version::V1));
+        assert_eq!(Version::fitting(37), Some(Version::V2));
+        assert_eq!(Version::fitting(82), Some(Version::V2));
+        assert_eq!(Version::fitting(83), None);
+    }
+
+    /// The cells of one version never form a codeword of the other: the
+    /// cell counts differ, and each version has its own mask.
+    #[cfg(all(feature = "v1", feature = "v2"))]
+    #[test]
+    fn versions_do_not_cross_read() {
+        for i in 0..64u8 {
+            let msg: Vec<u8> = (0..20).map(|j| j ^ i.wrapping_mul(31)).collect();
+            let r1: Vec<bool> = encode_for(Version::V1, 1, &msg).unwrap().concat();
+            let r2: Vec<bool> = encode_for(Version::V2, 1, &msg).unwrap().concat();
+            assert!(cells_to_payload(&r1, Version::V2).is_none());
+            assert!(cells_to_payload(&r2, Version::V1).is_none());
+            // the same cell count, the wrong mask: v1 bits unmasked as v2 cannot
+            // be a valid v2 codeword either (and the reverse with v2's bits)
+            let mut as_v2 = vec![false; total_cells(&SPEC_V2)];
+            as_v2[..r1.len()].copy_from_slice(&r1);
+            assert!(cells_to_payload(&as_v2, Version::V2).is_none());
+            assert!(cells_to_payload(&r2[..r1.len()], Version::V1).is_none());
+        }
     }
 
     #[test]
     fn a_clean_frame_reads() {
         let msg = b"kwee26@stillpost.dev";
-        let img = render(msg, 420, 0.0, 170.0, false, false, 0.0, 1);
-        let got = decode(420, 420, &img).expect("clean frame");
-        assert_eq!((got.kind, got.payload.as_slice()), (KIND_ADDRESS, &msg[..]));
+        for &v in VERSIONS {
+            let img = render(v, msg, 420, 0.0, 170.0, false, false, 0.0, 1);
+            let got = decode(420, 420, &img).expect("clean frame");
+            assert_eq!(got.version, v);
+            assert_eq!((got.kind, got.payload.as_slice()), (KIND_ADDRESS, &msg[..]));
+        }
     }
 
+    #[cfg(feature = "v1")]
     #[test]
     fn it_reads_rotated_scaled_noisy_inverted_and_mirrored_frames() {
         let msg = b"someone.longer@relay.example.org";
@@ -1438,10 +1701,66 @@ mod tests {
         .enumerate()
         {
             let size = (scale * 2.6) as usize;
-            let img = render(msg, size, rot, scale, mirror, invert, noise, 7 + i as u32);
+            let img = render(
+                Version::V1,
+                msg,
+                size,
+                rot,
+                scale,
+                mirror,
+                invert,
+                noise,
+                7 + i as u32,
+            );
             let got = decode(size, size, &img).unwrap_or_else(|| {
                 panic!("case {i}: rot {rot} scale {scale} mirror {mirror} invert {invert}")
             });
+            assert_eq!(got.payload, msg, "case {i}");
+        }
+    }
+
+    /// The PAMP large pairing payload at its longest: 32 + 32 + 16 bytes.
+    #[cfg(feature = "v2")]
+    #[test]
+    fn v2_reads_a_full_pamp_pairing_payload_in_hard_frames() {
+        let mut msg = Vec::new();
+        msg.extend((0..32u8).map(|i| i.wrapping_mul(37) ^ 0xa5));
+        msg.extend((0..32u8).map(|i| i.wrapping_mul(91) ^ 0x3c));
+        msg.extend_from_slice(b"relay.example.io");
+        assert_eq!(msg.len(), 80);
+        for (i, &(rot, scale, mirror, invert, noise)) in [
+            (37.0, 170.0, false, false, 0.03),
+            (180.0, 150.0, false, false, 0.04),
+            (-95.0, 140.0, true, false, 0.04),
+            (250.0, 160.0, false, true, 0.03),
+            (301.0, 130.0, true, true, 0.04),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let size = (scale * 2.6) as usize;
+            let cells = encode_for(Version::V2, KIND_PAMP_PAIR, &msg).unwrap();
+            assert_eq!(decode_cells(&cells).unwrap().payload, msg);
+            let img = render_kind(
+                Version::V2,
+                KIND_PAMP_PAIR,
+                &msg,
+                size,
+                rot,
+                scale,
+                mirror,
+                invert,
+                noise,
+                11 + i as u32,
+            );
+            let got = decode(size, size, &img).unwrap_or_else(|| {
+                panic!("v2 case {i}: rot {rot} scale {scale} mirror {mirror} invert {invert}")
+            });
+            assert_eq!(
+                (got.version, got.kind),
+                (Version::V2, KIND_PAMP_PAIR),
+                "case {i}"
+            );
             assert_eq!(got.payload, msg, "case {i}");
         }
     }
@@ -1463,12 +1782,13 @@ mod tests {
         assert!(decode(size, size, &img).is_none());
         assert!(decode(size, size, &vec![128u8; size * size]).is_none());
     }
+    #[cfg(feature = "v1")]
     #[test]
     fn it_survives_a_smudge_and_a_small_frame() {
         let msg = b"kwee26@stillpost.dev";
         // small: 62 px per R means the whole code is about 130 px wide
         let size = 170;
-        let mut img = render(msg, size, 20.0, 62.0, false, false, 0.03, 3);
+        let mut img = render(Version::V1, msg, size, 20.0, 62.0, false, false, 0.03, 3);
         // a glare/smudge patch wipes out a block of cells (a few codeword bytes)
         for y in 72..84 {
             for x in 62..88 {
@@ -1479,10 +1799,33 @@ mod tests {
         assert_eq!(got.payload, msg);
     }
 
-    /// Cell patterns every implementation must reproduce (see `SPEC.md`).
+    /// v2 needs about 1.5 times v1's pixels per cell; 64 px per R (a code
+    /// about 130 px wide) must still read with noise and a mirror.
+    #[cfg(feature = "v2")]
     #[test]
-    fn the_published_vectors_hold() {
-        let text = include_str!("../vectors/v1.txt");
+    fn v2_reads_a_small_frame() {
+        let msg: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(53) ^ 0x5a).collect();
+        let size = 170;
+        for seed in 0..4u32 {
+            let rot = 17.0 + seed as f64 * 83.0;
+            let img = render(
+                Version::V2,
+                &msg,
+                size,
+                rot,
+                64.0,
+                seed % 2 == 1,
+                false,
+                0.04,
+                200 + seed,
+            );
+            let got = decode(size, size, &img).expect("small v2 frame");
+            assert_eq!(got.payload, msg, "seed {seed}");
+        }
+    }
+
+    /// Cell patterns every implementation must reproduce (see `SPEC.md`).
+    fn check_vectors(v: Version, text: &str) {
         let mut seen = 0;
         for line in text
             .lines()
@@ -1495,16 +1838,28 @@ mod tests {
             let bytes: Vec<u8> = (0..payload.len() / 2)
                 .map(|i| u8::from_str_radix(&payload[i * 2..i * 2 + 2], 16).unwrap())
                 .collect();
-            let rows = encode(kind, &bytes).unwrap();
+            let rows = encode_for(v, kind, &bytes).unwrap();
             let got: Vec<String> = rows
                 .iter()
                 .map(|r| r.iter().map(|&b| if b { '1' } else { '0' }).collect())
                 .collect();
-            assert_eq!(got, expect, "vector for kind {kind}");
+            assert_eq!(got, expect, "{v:?} vector for kind {kind}");
             let back = decode_cells(&rows).unwrap();
-            assert_eq!((back.kind, back.payload), (kind, bytes));
+            assert_eq!((back.version, back.kind, back.payload), (v, kind, bytes));
             seen += 1;
         }
         assert!(seen >= 3);
+    }
+
+    #[cfg(feature = "v1")]
+    #[test]
+    fn the_published_vectors_hold() {
+        check_vectors(Version::V1, include_str!("../vectors/v1.txt"));
+    }
+
+    #[cfg(feature = "v2")]
+    #[test]
+    fn the_published_v2_vectors_hold() {
+        check_vectors(Version::V2, include_str!("../vectors/v2.txt"));
     }
 }

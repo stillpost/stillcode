@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- Layout v2: sixteen tracks at a pitch of 0.040 R, 997 cells, a 124-byte codeword (84 data, 40 parity; corrects 20 wrong bytes), up to 82 payload bytes. It carries PAMP's large pairing code. It needs about 1.5 times the pixels per R of v1.
+- Cargo features `v1` and `v2`, both on by default. Each layout has its own mask, and a layout that is not compiled in is never read.
+- `Version`, `VERSIONS`, `encode_for` and `layout_for`; `Decoded` gains `version`. `encode`, `layout` and the root constants stay v1 and need the `v1` feature.
+- Kinds 6 (PAMP pairing, v2 only) and 7 (PAMP address hint).
+- v1 output is unchanged; `vectors/v1.txt` still holds, and `vectors/v2.txt` is new.
+
 ## 0.1.9
 
 - Refinement now also corrects perspective (two projective terms), lens distortion (one radial term) and rotation, which a coarse scan of the opening's direction seeds. Found on real phone photos of a screen: a sharp close-up showed 70% cell clarity yet failed because the opening's direction was several degrees out. Those photos now read.
