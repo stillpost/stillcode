@@ -15,8 +15,15 @@ read it; anything built on this crate or on [`SPEC.md`](SPEC.md) will.
 * **Reads** rotated, scaled, mirrored (front cameras), inverted, noisy and
   partly smudged, tilted frames from a plain greyscale image. No
   calibration.
-* **Zero dependencies**, no `unsafe`, no I/O. The crate draws nothing: you get
-  the cell layout and bits, and draw them however your UI draws.
+* **Terminal rendering.** `stillcode::render` rasterizes the full symbol —
+  ring, opening, centre dot, cells, waves — and prints it as Unicode
+  half-blocks (`▀ ▄ █`, two pixel rows per line, so it comes out round)
+  or as a plain-ASCII fallback. The bitmap also feeds straight back into
+  `decode`: a drawn code reads with its own payload. Try it:
+  `cargo run --example ascii -- kwee26@stillpost.dev`.
+* **Zero dependencies**, no `unsafe`, no I/O. The crate still draws
+  nothing on its own screens; the renderer is one more thing you can
+  ignore.
 
 ```rust
 use stillcode::{encode_for, layout_for, Version, KIND_ADDRESS};

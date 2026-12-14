@@ -174,6 +174,8 @@ impl Version {
 const STRIDE: usize = 1;
 
 /// Kinds of payload. The codec carries any; the apps define the meaning.
+pub mod render;
+
 pub const KIND_ADDRESS: u8 = 1; // UTF-8 "name@host"
 pub const KIND_PAIR: u8 = 2; // UTF-8 pairing link
 pub const KIND_FINGERPRINT: u8 = 3; // up to 36 raw bytes (identity chips)

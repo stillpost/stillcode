@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- `stillcode::render`: a terminal renderer. `rasterize` draws the whole
+  symbol into a bitmap (the ring with its round-capped opening, the
+  centre dot, every cell at its on/off radius, the three waves);
+  `Raster::half_blocks` prints it as Unicode half-blocks two pixel rows
+  per character line, and `Raster::ascii` the same grid in plain ASCII
+  (`#`, `'`, `.`, space) for terminals and logs that are not
+  Unicode-clean. `Raster::gray` returns the bitmap as a greyscale
+  frame, and the drawn code reads back through the crate's own decoder
+  with the payload it was drawn from — that round trip is a test.
+  `examples/ascii.rs` prints either layout from the command line.
+
 ## 0.2.0
 
 - Layout v2: sixteen tracks at a pitch of 0.040 R, 997 cells, a 124-byte codeword (84 data, 40 parity; corrects 20 wrong bytes), up to 82 payload bytes. It carries PAMP's large pairing code. It needs about 1.5 times the pixels per R of v1.
